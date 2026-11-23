@@ -360,14 +360,29 @@ impl<'a, 'b> Clips<'a, 'b> {
 /// word, rate, duration, the phase parameter at `+28`, flags and the playback mode at `+2F`.
 /// Weighted clips at `+00` (`80802687`) are 12-byte rows of ordinal, cumulative weight and
 /// storage size, as native rows (`80803737`) are.
+///
+/// Rise of Iron PS4 packs the same fields without the zero word: from `+10`, driver kind,
+/// constant weight, parameter, rate, duration, the phase parameter at `+24`, flags with the
+/// playback mode at `+2B`, and four bytes of padding. The native block takes the zero word back.
+/// Before this, all 310 PS4 options of 184 imports failed the zero-word check, so every weapon
+/// kept the donor's coupled layers (Zhalo Supercell: arms offset left after firing until idle
+/// snapped them back, 2026-11-21).
 fn option(
     t: &Tables,
     at: usize,
     mut slot: impl FnMut(u32) -> Result<(u32, u32)>,
 ) -> Result<LayerOption> {
     let mut playback = t.layers.bytes::<32>(at + 16)?;
+    if crate::d1_roi::platform::ps4() {
+        ensure!(
+            t.layers.u32(at + 44)? == 0,
+            "Source layer option driver or playback differs"
+        );
+        playback.copy_within(12..28, 16);
+        playback[12..16].fill(0);
+    }
     ensure!(
-        matches!(t.layers.u32(at + 16)?, 1 | 2) && t.layers.u32(at + 28)? == 0 && playback[31] <= 3,
+        matches!(t.layers.u32(at + 16)?, 1 | 2) && playback[12..16] == [0; 4] && playback[31] <= 3,
         "Source layer option driver or playback differs"
     );
     for field in [8, 24] {

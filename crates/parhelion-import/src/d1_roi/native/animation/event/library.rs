@@ -231,8 +231,20 @@ impl Library {
             if let Some(tag) = target {
                 put(native, record.at + SHIFT + 24, &tag.to_le_bytes());
             }
-            events.push(json!({"frame":record.frame,"source_offset":record.at,"native_offset":record.at + SHIFT,
-                "native_class":record.key.class,"path":record.key.path,"source_resource":record.resource,"native_resource":target}));
+            let mut event = json!({"frame":record.frame,"source_offset":record.at,"native_offset":record.at + SHIFT,
+                "native_class":record.key.class,"path":record.key.path,"source_resource":record.resource,"native_resource":target});
+            // A named event (its kind, a 2, then its hash) dispatches by the hash to the
+            // attachment's named audio groups.
+            if crate::d1_roi::platform::ps4()
+                && record.key.class == 0x80809031
+                && let Some(hash) = record.key.data.get(6..10)
+            {
+                event["named_event"] = json!(format!(
+                    "{:08X}",
+                    u32::from_le_bytes(hash.try_into().expect("four hash bytes"))
+                ));
+            }
+            events.push(event);
         }
         Ok(
             json!({"events":events,"cues":[],"patches":[],"binding":"matching_native_event_dispatch_and_resource_path","source_timing_preserved":true,"gameplay_verified":false}),

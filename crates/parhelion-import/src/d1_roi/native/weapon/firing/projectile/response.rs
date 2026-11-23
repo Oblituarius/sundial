@@ -1034,7 +1034,12 @@ fn native_parameter(
                 Some(u32::MAX) => u32::MAX,
                 tag => tag
                     .and_then(|tag| unique(graphs, tag).or_else(|| fallback.get(&tag).copied()))
-                    .context("Created projectile profile response has no native counterpart")?,
+                    .with_context(|| {
+                        format!(
+                            "Created projectile profile response has no native counterpart ({:08X})",
+                            tag.unwrap_or(0)
+                        )
+                    })?,
             };
             let mut bytes = action.common.clone();
             bytes[8..12].copy_from_slice(&profile.to_le_bytes());

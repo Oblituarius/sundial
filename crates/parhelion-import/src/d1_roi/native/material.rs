@@ -368,6 +368,18 @@ const BORROWED_TECHNIQUES: [(usize, u16, u32); 28] = [
     (14, 139, 0x80EF5148),
 ];
 
+/// Stock gear techniques with a cutout, for PS4 surface draws whose source program discards
+/// where gearstack blue is below a threshold ([`super::reflection::Cutout::Blue`]), by native
+/// layout. Their pixel program `8152E760` is the surface program of `BORROWED_TECHNIQUES` stage 0
+/// (same gearstack convention: undyed metalness `sat(alpha * 255 / 32)`, dyed at alpha 40/255)
+/// with coverage `sat(blue * 7.96875)`, which the stock-convention gearstack carries as the
+/// source blue, discarded below `cb0[2].x` (a hashed test instead when `cb0[3].x` is set, which
+/// its expression takes from the frame). Each shares its vertex program with the stage-0 row of
+/// its layout and has no object inputs (`techdump gearclip ps 8152E760`, 2026-11-20: 345
+/// distinct discarding stock gear programs, these the only G-buffer ones without object
+/// inputs). Layout 123 has none, and its draws lift.
+const CUTOUT_TECHNIQUES: [(u16, u32); 3] = [(30, 0x80EF373B), (138, 0x80EF3740), (139, 0x80EF5339)];
+
 /// PS4 draw stages whose materials lift their own GCN programs: decals additive (6),
 /// transparents (7), distortion (8), light shaft occlusion (9) and lens flares (11). Their
 /// effect programs (scrolling emission, arcs, glows) have no stock equivalent. Gbuffer,
@@ -416,14 +428,13 @@ const RETICLE_MATERIAL: u32 = 0x80BA7DA2;
 ///
 /// A reticle ports only when its pixel stage (program, textures, constants and initial values)
 /// equals the ported source's. The same program and dot draw 36 Rise of Iron reticles in 13
-/// colourings (`techdump matbyps 80A3D246`: Gjallarhorn's red dot, green and blue dots…); the
-/// port's redrawn white core and orange glow belong to The First Curse alone, so the others
-/// keep their own lifted programs and colours.
-const PORTED_RETICLES: [(u32, u32, &[u32]); 1] = [(
-    0x80A734AE,
-    0x815287EC,
-    &[0x0E36F79F, 0x32CC5402, 0x79FD498A, 0x9F7F13A9, 0xF061CA4E],
-)];
+/// colourings (`techdump matbyps 80A3D246`: Gjallarhorn's red dot, green and blue dots…).
+///
+/// The table is empty: The First Curse's row (`80A734AE` → `815287EC`, inputs `0E36F79F`,
+/// `32CC5402`, `79FD498A`, `9F7F13A9`, `F061CA4E`) drew The Last Word's redrawn star, which in
+/// game is a moving yellow blob rather than the source's reticle (user, 2026-11-20). It lifts its
+/// own program like the other 35, at its own sight depth.
+const PORTED_RETICLES: [(u32, u32, &[u32]); 0] = [];
 
 /// A reticle vertex expression's tail: extern `0x49` field 4 (the reticle viewport) into one
 /// constant row. The client sets extern `0x49` only for the reticle stage, so the lens drops
@@ -710,7 +721,7 @@ impl Assembly<'_> {
         source: &Payload,
         draw: &Draw,
         equipment: &Equipment,
-    ) -> Result<(Vec<[f32; 4]>, BTreeMap<u32, super::reflection::Slot>)> {
+    ) -> Result<(Vec<[f32; 4]>, BTreeMap<u32, super::reflection::Slot>, usize)> {
         use super::reflection::Slot;
         const FROM: usize = 0x2A8;
         let selected = equipment.dyes.contains_key(&(draw.dye / 2));
@@ -757,9 +768,15 @@ impl Assembly<'_> {
             },
         )?;
         program.initialize(&values)?;
+        let (mut stop, mut objects) = (None, 0);
         let rows = program
-            .bound_outputs(&values)
-            .context("Source pixel expression reads more than constants and the dye")?;
+            .bound_outputs(&values, &mut stop, &mut objects)
+            .with_context(|| {
+                format!(
+                    "Source pixel expression reads more than constants and the dye (operation {})",
+                    stop.map_or("-".to_owned(), |op| format!("{op:02X}"))
+                )
+            })?;
         let mut slots = BTreeMap::new();
         for row in source.array(FROM + 0x10, 8, Some(0x80801B28))? {
             let tag = source.u32(row + 4)?;
@@ -784,7 +801,7 @@ impl Assembly<'_> {
             };
             slots.insert(*slot, held);
         }
-        Ok((rows, slots))
+        Ok((rows, slots, objects))
     }
 
     /// A single-level 4x4 texture of one colour.
@@ -1233,29 +1250,49 @@ impl Assembly<'_> {
         Ok(self.native.tag(technique, Some(0x808071E8))?.u32(0x18)? & RIGID_MODEL_SCOPE != 0)
     }
 
+    /// The stock cutout technique for a surface draw of `layout` ([`CUTOUT_TECHNIQUES`]).
+    fn cutout_choice(&self, layout: u16) -> Option<u32> {
+        let find = |fits: &dyn Fn(u16) -> bool| {
+            CUTOUT_TECHNIQUES
+                .iter()
+                .find(|(stock, _)| fits(*stock))
+                .map(|(_, technique)| *technique)
+        };
+        find(&|stock| self.layouts.same_elements(layout, stock))
+            .or_else(|| find(&|stock| self.layouts.feeds(layout, stock)))
+    }
+
     /// Copy the stock technique that draws this stage with the same vertex elements, and bind
-    /// the gear resources its programs read to the converted plates and the draw's dye.
+    /// the gear resources its programs read to the converted plates and the draw's dye. With a
+    /// `cutout` threshold, a surface draw takes the stock cutout technique of its layout, which
+    /// discards where gearstack blue is below it.
     fn borrowed_technique(
         &mut self,
         tag: u32,
         symbol: &str,
         draw: &Draw,
         equipment: &Equipment,
+        cutout: Option<f32>,
     ) -> Result<String> {
         let (pass, layout) = (draw.stage, draw.layout);
-        let technique = self.borrowed_choice(pass, layout)?;
+        let technique = match cutout {
+            Some(_) => self
+                .cutout_choice(layout)
+                .context("No stock cutout technique for this layout")?,
+            None => self.borrowed_choice(pass, layout)?,
+        };
         let stock = self.native.tag(technique, Some(0x808071E8))?;
-        // A surface draw binds the albedo plate with its source reflection baked in.
+        // A surface draw binds albedo and gearstack plates with its source reflection as metal.
         let reflected;
         let equipment = match self.reflection_plate(tag, draw, equipment)? {
-            Some(plate) => {
+            Some((plate, gear_stack)) => {
                 reflected = Equipment {
                     plates: [
                         plate,
                         equipment.plates[1].clone(),
                         equipment.plates[2].clone(),
                     ],
-                    gear_stack: equipment.gear_stack.clone(),
+                    gear_stack,
                     dyes: equipment.dyes.clone(),
                 };
                 &reflected
@@ -1286,6 +1323,16 @@ impl Assembly<'_> {
             )?);
         }
         stages.extend(self.vertex_offset(tag, &stock, &mut out, &mut patches, symbol)?);
+        if let Some(threshold) = cutout {
+            // The source threshold in the pixel values' row 2 lane x.
+            let mut values = vectors(&Payload(out.clone()), 0x2C8 + 0x50)?;
+            ensure!(
+                values.len() >= 48,
+                "Stock cutout technique lacks its threshold row"
+            );
+            values[32..36].copy_from_slice(&threshold.to_le_bytes());
+            array(&mut out, 0x2C8 + 0x50, 0x80800090, &values, 16)?;
+        }
         size(&mut out)?;
         self.approximations.insert(
             "PS4 surface, shadow and depth draws, and effect draws whose GCN program does not lift, borrow a stock Shadowkeep gear technique for their stage and vertex layout, bound to the converted plates, the draw's dye and a gearstack rewritten in the stock convention without occlusion or emission".to_owned(),
@@ -1294,7 +1341,11 @@ impl Assembly<'_> {
             self.approximations
                 .insert("PS4 draws without a source dye use a neutral dye colour".to_owned());
         }
-        self.evidence.push(json!({"material":tag,"symbol":symbol,"pass":pass,"layout":layout,"borrowed_technique":technique,"gear_bindings":stages}));
+        let mut row = json!({"material":tag,"symbol":symbol,"pass":pass,"layout":layout,"borrowed_technique":technique,"gear_bindings":stages});
+        if let Some(threshold) = cutout {
+            row["cutout_threshold"] = json!(threshold);
+        }
+        self.evidence.push(row);
         let template = self.class_template(0x808071E8)?;
         self.node(symbol, template, &out, None, &patches)
     }
@@ -1578,9 +1629,33 @@ impl Assembly<'_> {
             {
                 return Ok(symbol);
             }
+            // A surface whose program discards by gearstack blue borrows a stock cutout
+            // technique; one that discards by anything else lifts its own program.
+            let cutout = self.cutout(tag, &draw, equipment)?;
+            if draw.stage == 0 {
+                // Why a surface draw would lift, for the census.
+                let reason = if self.borrows_rigid_model(&draw)? {
+                    Some("rigid_model_scope")
+                } else if cutout == super::reflection::Cutout::Other {
+                    Some("cutout_not_by_blue")
+                } else if matches!(cutout, super::reflection::Cutout::Blue(_))
+                    && self.cutout_choice(draw.layout).is_none()
+                {
+                    Some("cutout_layout_without_stock_technique")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.evidence
+                        .push(json!({"material":tag,"pass":0,"layout":draw.layout,"lift_reason":reason}));
+                }
+            }
             if (LIFTED_STAGES.contains(&draw.stage)
                 || draw.stage == RETICLE_STAGE
-                || self.borrows_rigid_model(&draw)?)
+                || self.borrows_rigid_model(&draw)?
+                || cutout == super::reflection::Cutout::Other
+                || matches!(cutout, super::reflection::Cutout::Blue(_))
+                    && self.cutout_choice(draw.layout).is_none())
                 && let Some(symbol) = self.lifted_material(tag, symbol, &draw, equipment)?
             {
                 return Ok(symbol);
@@ -1594,7 +1669,11 @@ impl Assembly<'_> {
                     .to_owned();
                 anyhow::bail!("PS4 sight reticle program does not lift: {reason}");
             }
-            return self.borrowed_technique(tag, symbol, &draw, equipment);
+            let threshold = match cutout {
+                super::reflection::Cutout::Blue(threshold) => Some(threshold),
+                _ => None,
+            };
+            return self.borrowed_technique(tag, symbol, &draw, equipment, threshold);
         }
         self.source_material(tag, symbol, draw, equipment, None)
     }

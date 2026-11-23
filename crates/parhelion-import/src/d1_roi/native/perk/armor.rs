@@ -3,7 +3,7 @@
 use super::*;
 
 /// The investment item table: its payload and its 24-byte rows of hash and definition tag.
-fn item_table(native: &mut Reader) -> Result<std::sync::Arc<Payload>> {
+pub(super) fn item_table(native: &mut Reader) -> Result<std::sync::Arc<Payload>> {
     let globals = native
         .manager
         .lookup

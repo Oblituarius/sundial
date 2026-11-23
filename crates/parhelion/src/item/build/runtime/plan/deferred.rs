@@ -139,6 +139,18 @@ impl Graph {
         self.names.get(&tag).map_or(&[], Vec::as_slice)
     }
 
+    /// The authored entries that words of the resident native `tables` name, read as candidate
+    /// references like entry payloads. A type-16 owner or loading index they name still loads on
+    /// demand: the client asks for it through the table, as it does for a dye's relation.
+    fn table_referents(&self, tables: &[&[u8]]) -> BTreeSet<u32> {
+        tables
+            .iter()
+            .flat_map(|table| table.chunks_exact(4))
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .filter(|word| self.entries.contains_key(word) && !self.boundary(*word))
+            .collect()
+    }
+
     /// A type-16 owner or a loading index, which a group walk does not cross.
     fn boundary(&self, tag: u32) -> bool {
         self.entries
@@ -199,7 +211,43 @@ struct Selection<'g> {
     pending: Vec<u32>,
 }
 
-impl Selection<'_> {
+impl<'g> Selection<'g> {
+    /// The settled selection: every entry outside the relations' groups is resident, and so is
+    /// every entry in `pinned`, which a resident native table names. The sandbox pattern
+    /// entity assignment (`80EC3F60`) is such a table: the client reads each weapon's runtime
+    /// entity through it when the inventory compares stats (exe `0xF2DA60`), and a missing entity
+    /// stops the client there. Gjallarhorn's runtime entity, which a private relation's group
+    /// also reached, left the index and its inventory tooltip crashed (2026-11-21).
+    fn settled(
+        graph: &'g Graph,
+        reach: &'g BTreeMap<u32, BTreeSet<u32>>,
+        relations: BTreeMap<u32, u32>,
+        pinned: &BTreeSet<u32>,
+    ) -> Self {
+        let mut grouped = BTreeSet::new();
+        for (relation, companion) in &relations {
+            grouped.insert(*relation);
+            grouped.insert(*companion);
+            grouped.extend(reach[relation].iter().copied());
+        }
+        let resident: BTreeSet<u32> = graph
+            .entries
+            .keys()
+            .copied()
+            .filter(|tag| !grouped.contains(tag) || pinned.contains(tag))
+            .collect();
+        let mut selection = Selection {
+            graph,
+            reach,
+            relations,
+            grouped,
+            pending: resident.iter().copied().collect(),
+            resident,
+        };
+        selection.settle();
+        selection
+    }
+
     /// Keeps `relation` and its group resident, as every relation was before.
     fn keep(&mut self, relation: u32) {
         let Some(companion) = self.relations.remove(&relation) else {
@@ -315,27 +363,12 @@ impl Payloads {
             .keys()
             .map(|&relation| (relation, graph.reach(relation)))
             .collect::<BTreeMap<_, _>>();
-        let mut grouped = BTreeSet::new();
-        for (relation, companion) in &relations {
-            grouped.insert(*relation);
-            grouped.insert(*companion);
-            grouped.extend(reach[relation].iter().copied());
-        }
-        let resident: BTreeSet<u32> = graph
-            .entries
-            .keys()
-            .copied()
-            .filter(|tag| !grouped.contains(tag))
-            .collect();
-        let mut selection = Selection {
-            graph: &graph,
-            reach: &reach,
-            relations,
-            grouped,
-            pending: resident.iter().copied().collect(),
-            resident,
-        };
-        selection.settle();
+        let pinned = graph.table_referents(&[
+            &self.entity_assignments,
+            &self.sandbox_perk_indices,
+            &self.finished_sandbox_perks,
+        ]);
+        let selection = Selection::settled(&graph, &reach, relations, &pinned);
         let deferred = selection.deferred();
         // Each relation's companion lists what its group now carries.
         for (relation, companion) in &selection.relations {
@@ -365,5 +398,63 @@ impl Payloads {
         self.on_demand = deferred.into_iter().map(TagHash).collect();
         timings.on_demand = started.elapsed();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(class: u32, file_type: u8) -> Entry {
+        Entry {
+            place: Place::Weapon(0),
+            class,
+            file_type,
+            size: 4,
+        }
+    }
+
+    /// A resident component asks for a relation (type 16) whose group reaches the weapon's runtime
+    /// entity and a clip, which no authored resident entry names: the runtime map pins the entity,
+    /// not the relation.
+    fn graph() -> Graph {
+        const ENTITY: u32 = 0x8000_0001;
+        const CLIP: u32 = 0x8000_0002;
+        const RELATION: u32 = 0x8000_0003;
+        const COMPANION: u32 = 0x8000_0004;
+        const COMPONENT: u32 = 0x8000_0005;
+        Graph {
+            entries: HashMap::from([
+                (ENTITY, entry(0x8080_9C0F, 8)),
+                (CLIP, entry(0x8080_8F49, 8)),
+                (RELATION, entry(RELATION_CLASS, 16)),
+                (COMPANION, entry(COMPANION_CLASS, 8)),
+                (COMPONENT, entry(0x8080_3AC9, 8)),
+            ]),
+            names: HashMap::from([
+                (RELATION, vec![ENTITY, CLIP]),
+                (COMPANION, vec![RELATION]),
+                (COMPONENT, vec![RELATION]),
+            ]),
+        }
+    }
+
+    #[test]
+    fn runtime_map_keeps_a_grouped_runtime_entity_resident() {
+        let graph = graph();
+        let relations = BTreeMap::from([(0x8000_0003, 0x8000_0004)]);
+        let reach = BTreeMap::from([(0x8000_0003, graph.reach(0x8000_0003))]);
+        let unpinned = Selection::settled(&graph, &reach, relations.clone(), &BTreeSet::new());
+        assert!(unpinned.deferred().contains(&0x8000_0001));
+        let table = [0x8000_0001u32, 0x8000_0003]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>();
+        let pinned = graph.table_referents(&[&table]);
+        assert_eq!(pinned, BTreeSet::from([0x8000_0001]));
+        let selection = Selection::settled(&graph, &reach, relations, &pinned);
+        let deferred = selection.deferred();
+        assert!(!deferred.contains(&0x8000_0001));
+        assert!(deferred.contains(&0x8000_0002) && deferred.contains(&0x8000_0003));
     }
 }

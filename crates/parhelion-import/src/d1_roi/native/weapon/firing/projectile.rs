@@ -29,14 +29,20 @@ const NATIVE_CATEGORIES: u32 = 0x80C70CA1;
 pub(super) struct Private {
     pub damage_type: Option<u8>,
     pub categories: Option<Vec<u32>>,
+    /// The source's amount bounds (three floats), when they differ from the carrier's (PS4).
+    pub amount: Option<[u8; 12]>,
 }
 
 fn fingerprint(tag: u32, p: &Payload) -> Value {
     json!({"tag":tag,"sha256":hex::encode(Sha256::digest(&p.0))})
 }
 
-/// Qualify a source profile against the carrier's. Amount bounds, extent and the response family
-/// must agree. The damage type may differ, because both versions use the encoding Kinetic 0,
+/// Qualify a source profile against the carrier's. Extent and the response family must agree.
+/// On PS4 the amount bounds may differ and the private copy then takes the source's: Telesto's
+/// bolt and detonation profiles (`80AAEDB9`, `80AA2FCD`, ...) scale by 1.0 where fusion carrier
+/// profile `815266E8` scales each bolt by 0.05, so keeping the carrier's would deal a twentieth of
+/// the source's damage. Xbox One still requires equal bounds. The damage type may differ, because
+/// both versions use the encoding Kinetic 0,
 /// Solar 1, Arc 2, Void 3. The returned type then replaces the carrier's in a private copy, as a
 /// Rise of Iron sidearm's Arc direct hit does over carrier `8152AE89`. Category names may differ
 /// when the native dictionary lists every source name, and the private copy then declares the
@@ -63,12 +69,25 @@ fn profile(
     );
     let amount = s.pointer(sd + impulse(24))?;
     let (source_amount, native_amount) = (s.bytes::<13>(amount)?, n.bytes::<13>(nd + 20)?);
+    let reamount = source_amount[..12] != native_amount[..12];
     ensure!(
-        source_amount[..12] == native_amount[..12] && n.u8(nd + 16)? == 0 && n.u8(nd + 0x53)? == 0,
+        (!reamount || crate::d1_roi::platform::ps4())
+            && n.u8(nd + 16)? == 0
+            && n.u8(nd + 0x53)? == 0,
         "Projectile amount or native scaling differs"
     );
     for at in [amount, amount + 4, amount + 8] {
-        s.f32(at)?;
+        let value = s.f32(at)?;
+        ensure!(
+            !reamount || (value.is_finite() && value >= 0.0),
+            "Projectile source amount is not a finite non-negative scale"
+        );
+    }
+    if reamount {
+        ensure!(
+            ability_damage::profile(to, &n.0).is_some_and(|shape| shape.root == nd),
+            "Projectile amount or native profile shape is unqualified"
+        );
     }
     let retype = (source_amount[12] != native_amount[12]).then_some(source_amount[12]);
     if let Some(mode) = retype {
@@ -156,11 +175,13 @@ fn profile(
         fingerprint(to, &n),
         json!({"source":from,"native":to,"amount_bits":source_amount,
         "damage_type":{"source":source_amount[12],"native":native_amount[12],"private":retype.is_some()},
+        "amount":{"source":hex::encode(&source_amount[..12]),"native":hex::encode(&native_amount[..12]),"private":reamount},
         "categories":{"source":from_categories,"native":to_categories,"private":recategorized},
         "extra_native_responses":extra,"compatibility":"Native response bodies, audio and feedback are retained."}),
         Private {
             damage_type: retype,
             categories: recategorized.then_some(from_categories),
+            amount: reamount.then(|| source_amount[..12].try_into().unwrap()),
         },
     ))
 }
@@ -301,16 +322,17 @@ fn omit_unread(
     for graph in graphs {
         let p = source.read(graph)?;
         for row in p.array(32, 12, Some(0x80800715))? {
-            payloads.push(source.read(p.u32(row)?)?);
+            let owner = p.u32(row)?;
+            payloads.push((owner, source.read(owner)?));
         }
-        payloads.push(p);
+        payloads.push((graph, p));
     }
     for &(namespace, name) in omitted {
-        for p in &payloads {
+        for (tag, p) in &payloads {
             for at in (0..p.0.len().saturating_sub(3)).step_by(4) {
                 ensure!(
                     p.u32(at)? != name,
-                    "Source child creation parameter {name:08X} may have a reader"
+                    "Source child creation parameter {name:08X} may have a reader ({tag:08X} +{at:X})"
                 );
             }
         }
@@ -441,9 +463,14 @@ fn prepare_pair(
         s.owner(graph::Role::Movement)?,
         n.owner(graph::Role::Movement)?,
     );
+    // The source movement's direct-hit and secondary profiles, at their platform's offsets: PS4
+    // keeps the secondary 8 bytes earlier (`platform::movement`); reading Xbox `+1E0` there took
+    // the next field as a profile.
     let fields = [
-        sm.payload.u32(sm.definition + 0x128)?,
-        sm.payload.u32(sm.definition + 0x1E0)?,
+        sm.payload
+            .u32(sm.definition + crate::d1_roi::platform::movement(0x128))?,
+        sm.payload
+            .u32(sm.definition + crate::d1_roi::platform::movement(0x1E0))?,
     ];
     let fallback = fallback_profiles(source, native, (&sr, &nr), (&fields, nm))?;
     let registry = native.tag(0x80C70CA1, None)?;

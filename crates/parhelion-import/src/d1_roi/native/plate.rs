@@ -7,12 +7,13 @@ use super::*;
 /// programs (such as `80A0881C`) read red, a dye and detail mask, and green, the
 /// smoothness; D1 decal programs (such as `80A39D51`) read red and blue, the decal
 /// coverage. Stock gear program `81532DEA` reads ambient occlusion from red, smoothness
-/// from green and dyes where alpha is at least 40/255 (smaller alphas are emissive codes).
+/// from green and dyes where alpha is at least 40/255 (smaller alphas are metalness, alpha *
+/// 255/32, which [`super::reflection`] writes for a source reflection).
 /// Stock decal program `80C1CB29` reads its coverage as blue times 255/32. D1 has no
-/// per-texel occlusion or emission, so red is one, alpha is a dye selector at the D1
+/// per-texel occlusion, so red is one, alpha is a dye selector at the D1
 /// mask's midpoint, and blue is scaled down by 255/32. BC3 colour blocks always use four
 /// colours, so a three-colour source block is refitted.
-fn native_gear_stack(blocks: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn native_gear_stack(blocks: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         blocks.len().is_multiple_of(8),
         "Source gearstack plate is not whole BC1 blocks"
@@ -57,35 +58,48 @@ fn native_gear_stack(blocks: &[u8]) -> Result<Vec<u8>> {
         let texels = (0..16)
             .map(|i| [green[texel(i)], blue[texel(i)] * 32 / 255])
             .collect::<Vec<_>>();
-        let distance =
-            |a: [u32; 2], b: [u32; 2]| a[0].abs_diff(b[0]).pow(2) + a[1].abs_diff(b[1]).pow(2);
-        let (mut far, mut span) = ((0, 0), 0);
-        for a in 0..16 {
-            for b in a + 1..16 {
-                if distance(texels[a], texels[b]) > span {
-                    (far, span) = ((a, b), distance(texels[a], texels[b]));
-                }
-            }
-        }
-        let quantize = |[g, b]: [u32; 2]| {
-            0xF800 | (((g * 63 + 127) / 255) as u16) << 5 | ((b * 31 + 127) / 255) as u16
-        };
-        let (e0, e1) = (quantize(texels[far.0]), quantize(texels[far.1]));
-        let [q0, q1] = [e0, e1].map(|e| [expand((e >> 5) & 63, 6), expand(e & 31, 5)]);
-        let mix = |a: u32, b: u32| [0, 1].map(|c| (a * q0[c] + b * q1[c]) / 3);
-        let palette = [q0, q1, mix(2, 1), mix(1, 2)];
-        let mut selected = 0u32;
-        for (i, value) in texels.iter().enumerate() {
-            let nearest = (0..4)
-                .min_by_key(|&index| distance(palette[index], *value))
-                .unwrap_or(0);
-            selected |= (nearest as u32) << (2 * i);
-        }
-        out.extend(e0.to_le_bytes());
-        out.extend(e1.to_le_bytes());
-        out.extend(selected.to_le_bytes());
+        out.extend(fit_green_blue(&texels));
     }
     Ok(out)
+}
+
+/// A stock-convention gearstack colour block (BC3, four colours) for 16 texels of green
+/// (smoothness) and blue (decal coverage, already in the stock range), red one: endpoints at
+/// the two texels farthest apart, each texel the nearest palette entry.
+pub(super) fn fit_green_blue(texels: &[[u32; 2]]) -> [u8; 8] {
+    let expand = |value: u16, bits: u32| {
+        let value = u32::from(value);
+        (value << (8 - bits)) | (value >> (2 * bits - 8))
+    };
+    let distance =
+        |a: [u32; 2], b: [u32; 2]| a[0].abs_diff(b[0]).pow(2) + a[1].abs_diff(b[1]).pow(2);
+    let (mut far, mut span) = ((0, 0), 0);
+    for a in 0..16 {
+        for b in a + 1..16 {
+            if distance(texels[a], texels[b]) > span {
+                (far, span) = ((a, b), distance(texels[a], texels[b]));
+            }
+        }
+    }
+    let quantize = |[g, b]: [u32; 2]| {
+        0xF800 | (((g * 63 + 127) / 255) as u16) << 5 | ((b * 31 + 127) / 255) as u16
+    };
+    let (e0, e1) = (quantize(texels[far.0]), quantize(texels[far.1]));
+    let [q0, q1] = [e0, e1].map(|e| [expand((e >> 5) & 63, 6), expand(e & 31, 5)]);
+    let mix = |a: u32, b: u32| [0, 1].map(|c| (a * q0[c] + b * q1[c]) / 3);
+    let palette = [q0, q1, mix(2, 1), mix(1, 2)];
+    let mut selected = 0u32;
+    for (i, value) in texels.iter().enumerate() {
+        let nearest = (0..4)
+            .min_by_key(|&index| distance(palette[index], *value))
+            .unwrap_or(0);
+        selected |= (nearest as u32) << (2 * i);
+    }
+    let mut block = [0u8; 8];
+    block[..2].copy_from_slice(&e0.to_le_bytes());
+    block[2..4].copy_from_slice(&e1.to_le_bytes());
+    block[4..].copy_from_slice(&selected.to_le_bytes());
+    block
 }
 
 impl Assembly<'_> {

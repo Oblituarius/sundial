@@ -20,8 +20,11 @@ pub(in crate::d1_roi) trait Inputs {
     fn interpolant(&self, attribute: u8, lane: u8) -> f32;
     /// The bits of dword `dword` of constant buffer `slot`.
     fn constant(&self, slot: u8, dword: u32) -> u32;
-    /// A filtered or loaded texel of texture `slot`.
-    fn sample(&self, slot: u8) -> [f32; 4];
+    /// A filtered or loaded texel of texture `slot` by image opcode `op` (32 sample, 36 at a
+    /// level, 37 with a bias, 39 at level zero, 1 load) and the four address registers from
+    /// the instruction's first (a cube's face coordinates and face, then its level for 36, or
+    /// its bias first for 37).
+    fn sample(&self, slot: u8, op: u8, address: [f32; 4]) -> [f32; 4];
 }
 
 /// A decoded pixel program ready to run.
@@ -451,7 +454,13 @@ impl Lane<'_> {
             14 => [1u32, 1, 1, 1].map(f32::from_bits),
             // Level of detail queries: the top level.
             96 => [0.0; 4],
-            1 | 32 | 34 | 36 | 37 | 39 => self.inputs.sample(texture),
+            1 | 32 | 34 | 36 | 37 | 39 => {
+                let address = std::array::from_fn(|k| {
+                    let register = usize::from(image.vaddr) + k;
+                    f32::from_bits(self.v.get(register).copied().unwrap_or(0))
+                });
+                self.inputs.sample(texture, image.op, address)
+            }
             other => bail!("Unsupported GCN image opcode {other}"),
         };
         let mut register = image.vdata;

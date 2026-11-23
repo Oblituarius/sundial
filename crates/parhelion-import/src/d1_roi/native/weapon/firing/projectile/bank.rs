@@ -335,7 +335,8 @@ fn reshape(
     Ok(created)
 }
 
-/// A private profile copy of `tag` with the source's damage type and category names, named
+/// A private profile copy of `tag` with the source's damage type, category names and amount
+/// bounds (the three floats before the damage type), named
 /// `symbol`. Its root and paired block name the copy itself.
 fn private_profile(
     assembly: &mut Assembly<'_>,
@@ -348,6 +349,9 @@ fn private_profile(
         .context("Retyped projectile profile shape differs")?;
     if let Some(mode) = private.damage_type {
         payload.0[shape.root + 0x20] = mode;
+    }
+    if let Some(amount) = private.amount {
+        put(&mut payload.0, shape.root + 0x14, &amount)?;
     }
     // Native category rows of `808094B3` name the native dictionary at `+10`.
     if let Some(names) = &private.categories {
@@ -393,7 +397,8 @@ fn fill_profiles(
             movement.patch(at, &symbol)?;
         }
         report.push(json!({"native":tag,"symbol":symbol,"field":field,
-            "damage_type":private.damage_type,"categories":private.categories,"references":places}));
+            "damage_type":private.damage_type,"categories":private.categories,
+            "amount":private.amount.map(hex::encode),"references":places}));
     }
     Ok(report)
 }

@@ -17,6 +17,7 @@ mod network;
 mod sequence;
 mod status;
 
+#[derive(Clone, Copy)]
 struct Modifier {
     component: u8,
     ability: u16,
@@ -54,7 +55,40 @@ fn envelope(count: usize) -> Result<u32> {
     ENVELOPES
         .iter()
         .find_map(|&(size, tag)| (size == count).then_some(tag))
-        .context("Source modifier count has no checked native envelope")
+        .with_context(|| format!("Source modifier count {count} has no checked native envelope"))
+}
+
+/// The stock envelope for `count` rows and its row count. Without an exact stock size, a PS4
+/// source takes the next larger envelope and fills its extra rows with inert ones (see
+/// [`inert`]): Lord of Wolves' holstered tuning bank `80A7F22B` has 18 rows, and stock graphs
+/// carry 17 or 19. Xbox One keeps exact sizes.
+fn envelope_for(count: usize) -> Result<(usize, u32)> {
+    if let Some(&found) = ENVELOPES.iter().find(|&&(size, _)| size == count) {
+        return Ok(found);
+    }
+    ensure!(
+        crate::d1_roi::platform::ps4(),
+        "Source modifier count {count} has no checked native envelope"
+    );
+    ENVELOPES
+        .iter()
+        .filter(|&&(size, _)| size > count)
+        .min_by_key(|&&(size, _)| size)
+        .copied()
+        .with_context(|| format!("Source modifier count {count} has no checked native envelope"))
+}
+
+/// A row that changes nothing: it adds zero to the first source row's own input, so the padded
+/// envelope's extra rows read a qualified input and leave it unchanged.
+fn inert(first: &Modifier) -> Modifier {
+    Modifier {
+        component: first.component,
+        ability: first.ability,
+        input: first.input,
+        operation: 0,
+        amount: 0.0,
+        change: 0.0,
+    }
 }
 
 fn input(component: u8, ability: u16, source: u16) -> Result<u16> {
@@ -160,9 +194,11 @@ fn modifier_owner(source: &Source, graph: &Payload, owner: u32) -> Result<Vec<Mo
     let instances = p.array(runtime + 0x30, 120, Some(0x80802B7B))?;
     ensure!(
         rows.len() == instances.len(),
-        "Source modifier count has no checked native envelope"
+        "Source modifier count has no checked native envelope: {} settings rows, {} instances",
+        rows.len(),
+        instances.len()
     );
-    envelope(rows.len())?;
+    envelope_for(rows.len())?;
     let mut result = Vec::new();
     for (&at, &instance) in rows.iter().zip(&instances) {
         ensure!(
@@ -886,7 +922,19 @@ fn modifier_patch(
     // Each shipped graph contains only one modifier bank with the same number
     // of live rows. Private patches replace every row, retaining native allocation
     // and initialization without inheriting the carrier's numeric behavior.
-    let tag = envelope(rows.len())?;
+    let (size, tag) = envelope_for(rows.len())?;
+    let padded;
+    let rows = if size > rows.len() {
+        let first = rows.first().context("Source modifier bank has no rows")?;
+        padded = rows
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_with(|| inert(first)).take(size - rows.len()))
+            .collect::<Vec<_>>();
+        &padded[..]
+    } else {
+        rows
+    };
     let graph = native.tag(tag, Some(0x80809C0F))?;
     let owners = graph.array(16, 12, Some(0x80809C04))?;
     ensure!(

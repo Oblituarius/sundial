@@ -1369,6 +1369,38 @@ impl Graph {
                 true
             }
         });
+        // Category provider `808094A4` feeds only the category's settings request, which stock
+        // graphs leave unbound, as a source category without a settings connection does (see
+        // `effect::TEMPLATE_ONLY`). A left-out provider then leaves with its row, as Telesto's
+        // fusion carrier `80EF0CEB` provider `80FA36E3` does.
+        // The source lists its unbound settings request with no provider.
+        let source_category_settings = source_links
+            .iter()
+            .any(|link| link["consumer"] == "category/settings" && !link["provider"].is_null());
+        let category_providers = native
+            .left_out
+            .iter()
+            .filter(|owner| owner.payload.u32(owner.instance - 4).ok() == Some(0x808094A4))
+            .map(|owner| u64::from(owner.tag))
+            .collect::<BTreeSet<_>>();
+        let mut unbound_category_settings = Vec::new();
+        native_links.retain(|link| {
+            let unbound = !source_category_settings
+                && link["provider"] == "left_out"
+                && link["consumer"] == "category/settings"
+                && link["owner"]
+                    .as_u64()
+                    .is_some_and(|tag| category_providers.contains(&tag));
+            if unbound {
+                unbound_category_settings.push(link.clone());
+            }
+            !unbound
+        });
+        if !unbound_category_settings.is_empty() {
+            source_links.retain(|link| {
+                !(link["consumer"] == "category/settings" && link["provider"].is_null())
+            });
+        }
         let CarrierLinks {
             context_links,
             carrier_receiver_links,
@@ -1446,7 +1478,7 @@ impl Graph {
             json!({"source":sn,"native":nn,"connections":source_links,"additional_child_parameters":additional_links,
             "settings":settings,"context":context_links,"carrier_only":dropped_links,"created":created_links,"carrier_sequence_inputs":sequence_links,"source_sequence_inputs":source_sequence_links,
             "left_out_components":native.left_out.iter().map(|owner| owner.tag).collect::<Vec<_>>(),
-            "left_out_inputs":left_out_inputs,
+            "left_out_inputs":left_out_inputs,"unbound_category_settings":unbound_category_settings,
             "source_omitted":omitted_links,"carrier_getters":carrier_getters,"unkept_source_inputs":unkept,
             "receiver":{"rows":receiver_rows,"replaced":replaced.iter().map(|(index, row)| json!({"row":index,"name":row.0})).collect::<Vec<_>>(),
                 "moved_from_context":moved,"renamed_getters":swapped,"carrier_only":carrier_receiver_links},
@@ -1529,7 +1561,9 @@ fn retained_carrier_links(
             .and_then(|path| path.strip_prefix("bank/"))
             .and_then(|rest| rest.split_once('/'))
             .and_then(|(_, name)| u32::from_str_radix(name, 16).ok())
-            .context("Left-out projectile component supplies a kept component")?;
+            .with_context(|| {
+                format!("Left-out projectile component supplies a kept component: {link}")
+            })?;
         // A settings input takes the source's selection in the private graph, as the
         // carrier movement's settings read `5D64368A`.
         ensure!(

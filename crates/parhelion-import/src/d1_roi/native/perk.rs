@@ -1265,11 +1265,13 @@ struct Choice {
 /// choice supplies only a finished-perk layout. Empty sight and magazine plugs are valid
 /// choices, so search the remaining default and alternate choices before refusing it. A private
 /// plug clones each finished perk once, so a talent step with several source perks needs a
-/// different one for each, and the search continues until it has `needed` of them.
+/// different one for each, and the search continues until it has `needed` of them. A weapon donor
+/// whose plugs lend too few borrows the rest from other stock weapons, see [`borrow_templates`].
 fn templates(
     assembly: &mut Assembly<'_>,
     sockets: &[Value],
     needed: usize,
+    donor: Option<u32>,
 ) -> Result<(u32, Vec<u16>)> {
     let mut visited = BTreeSet::new();
     let mut lender = None;
@@ -1304,7 +1306,70 @@ fn templates(
         }
     }
     let lender = lender.context("Native gameplay plug choices have no finished perk template")?;
+    if let Some(donor) = donor.filter(|_| templates.len() < needed) {
+        borrow_templates(assembly, donor, needed, &mut visited, &mut templates)?;
+    }
     Ok((lender, templates))
+}
+
+/// Finish `templates` from the plug choices of other stock weapons in the donor's bucket, in item
+/// table order. Lord of Wolves' only rig-compatible donor `CB7B5EDF` lends one finished perk,
+/// where its hidden step carries two source perks. A finished perk only carries the translated
+/// program, which replaces its behaviour, so no lender effect applies. The import reads a stock
+/// package view, so every listed weapon is stock.
+fn borrow_templates(
+    assembly: &mut Assembly<'_>,
+    donor: u32,
+    needed: usize,
+    visited: &mut BTreeSet<u32>,
+    templates: &mut Vec<u16>,
+) -> Result<()> {
+    let donor_tag = crate::tiger::shadowkeep::item_tag(&mut assembly.native, donor)?;
+    let bucket = assembly.native.tag(donor_tag, Some(0x80807BEA))?.u8(0xB8)?;
+    let items = armor::item_table(&mut assembly.native)?;
+    // The search can read much of the item table, so it keeps its reads in memory.
+    let mut scan = assembly.native.shared_discovery();
+    for row in items.array(8, 24, Some(0x80807BE8))? {
+        if templates.len() >= needed {
+            break;
+        }
+        let hash = items.u32(row)?;
+        if hash == donor || scan.tag(items.u32(row + 16)?, Some(0x80807BEA))?.u8(0xB8)? != bucket {
+            continue;
+        }
+        let sockets = match crate::tiger::shadowkeep::sockets(&mut scan, hash) {
+            Ok(sockets) => sockets,
+            Err(error) if crate::cancellation::is_cancelled(&error) => return Err(error),
+            Err(_) => continue,
+        };
+        for choice in sockets["sockets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|socket| socket["choices"].as_array().into_iter().flatten())
+        {
+            if templates.len() >= needed {
+                break;
+            }
+            if choice["item_kind"].as_u64() != Some(PERK_ITEM_KIND) {
+                continue;
+            }
+            let plug = u32::try_from(choice["hash"].as_u64().context("Native plug identity")?)?;
+            if !visited.insert(plug) {
+                continue;
+            }
+            let tag = crate::tiger::shadowkeep::item_tag(&mut scan, plug)?;
+            let item = scan.tag(tag, Some(0x80807BEA))?;
+            let perks = sundial::package_authoring::native_weapon::base_sandbox_perks(&item.0)
+                .map_err(anyhow::Error::msg)?;
+            for perk in perks {
+                if templates.len() < needed && !templates.contains(&perk) {
+                    templates.push(perk);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A column's choices without repeats, for armor, which offers every step. Rise of Iron's nodes can
@@ -1988,7 +2053,12 @@ pub(super) fn translate(
         .transpose()?
         .unwrap_or(sockets);
     let (_, extra_layouts) = self::perk_sockets(template_sockets, host)?;
-    let (template_hash, templates) = templates(assembly, template_sockets, needed)?;
+    let (template_hash, templates) = templates(
+        assembly,
+        template_sockets,
+        needed,
+        (host == Host::Weapon && assembly.source.platform() == 7).then_some(donor),
+    )?;
     let equivalents = stock_equivalents(assembly.source, &mut assembly.native, host)?;
     let (mut columns, mut mod_sockets) =
         clear_talent_sockets(sockets, intrinsic.as_ref(), &perk_sockets, host);
@@ -3038,6 +3108,14 @@ fn lower_talents(
         let node_index = node["index"].as_u64().context("Source talent node index")?;
         for step in node["steps"].as_array().context("Source talent steps")? {
             let name = step["name"].as_str().context("Source talent name")?;
+            // A PS4 weapon's unnamed hidden talent lowers under a working name, since every
+            // program needs one. [`hidden_folds`] renames its programs after the intrinsic it
+            // joins, as Queenbreakers' Bow's always-on modifier steps do.
+            let lowering_name = if ps4_weapon && column < 0 && name.trim().is_empty() {
+                "Hidden talent"
+            } else {
+                name
+            };
             let lowered = lower_step(
                 &mut StepContext {
                     source: assembly.source,
@@ -3054,7 +3132,7 @@ fn lower_talents(
                     item_properties: &mut item_properties,
                 },
                 step,
-                name,
+                lowering_name,
             );
             let mut lowered = match lowered {
                 Ok(lowered) => lowered,

@@ -235,8 +235,8 @@ fn sound(
     source_plugins: &BTreeMap<u32, u32>,
 ) -> Result<()> {
     let plugin = r.u32()?;
-    if plugin == silence::PLUGIN {
-        silence::source(r, w, source_plugins)?;
+    if effect::generator(plugin) {
+        silence::source(r, w, source_plugins, plugin)?;
         return parameter::node(r, w, dependencies);
     }
     ensure!(

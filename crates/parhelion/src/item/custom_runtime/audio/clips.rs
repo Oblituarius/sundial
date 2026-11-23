@@ -6,7 +6,8 @@
 use super::super::animation::ImportedAnimation;
 use super::*;
 
-fn event(payload: &[u8], index: usize, expected: u32) -> AuthoringResult<usize> {
+/// `any_flags` accepts any dispatch word at `+4`: an imported clip keeps its source event's.
+fn event(payload: &[u8], index: usize, expected: u32, any_flags: bool) -> AuthoringResult<usize> {
     let p = Payload(payload.to_vec());
     let rows = p
         .array(0x160, 8, Some(0x8080902B))
@@ -20,7 +21,7 @@ fn event(payload: &[u8], index: usize, expected: u32) -> AuthoringResult<usize> 
     if at < 4
         || word(payload, at - 4)? != 0x80809033
         || word(payload, at)? >> 16 != 3
-        || word(payload, at + 4)? != 2
+        || (!any_flags && word(payload, at + 4)? != 2)
         || word(payload, at + 24)? != expected
     {
         return Err(invalid(
@@ -54,16 +55,22 @@ pub(in crate::item) fn author(
             return Err(invalid("A clip event must resolve one source sound"));
         }
         let native = &natives[0];
-        let native_tag = hex(&native["tag"], "clip native sound")?;
+        // The cue the converted clip names now, when it differs from the native template.
+        let imported = row.get("clip_resource").is_some();
+        let native_tag = if imported {
+            hex(&row["clip_resource"], "clip resource")?
+        } else {
+            hex(&native["tag"], "clip native sound")?
+        };
         let mut matches = Vec::new();
         for (ordinal, (_, bytes)) in animation.clips.iter().enumerate() {
             if word(bytes, 0x120)? == name {
-                matches.push((false, ordinal, event(bytes, index, native_tag)?));
+                matches.push((false, ordinal, event(bytes, index, native_tag, imported)?));
             }
         }
         for (ordinal, (_, _, bytes)) in animation.extra_clips.iter().enumerate() {
             if word(bytes, 0x120)? == name {
-                matches.push((true, ordinal, event(bytes, index, native_tag)?));
+                matches.push((true, ordinal, event(bytes, index, native_tag, imported)?));
             }
         }
         if matches.is_empty() {

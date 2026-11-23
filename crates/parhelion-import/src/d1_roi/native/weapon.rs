@@ -119,6 +119,157 @@ pub(super) fn native_rows(rows: &mut [Value], template: u16) -> Result<()> {
     Ok(())
 }
 
+/// The source weapon's externally fed channels the native weapon bank lacks. A perk's Named
+/// Property write sets the entity channel of its key, and a channel bank receives one only by
+/// declaring it inherited: a local whose parent is the channel of its own name in the default
+/// namespace. Children inherit from the weapon by name: Thorn's projectile bank inherits its
+/// poison channels `EAB1CEE6` (Mark of the Devourer) and `4330F611` (its hidden talent) from the
+/// weapon bank `80AA2D43`, and its translated response reads them. The donor's Shadowkeep bank
+/// declares the ten other source inherited channels but not those two, so the poison never
+/// armed. Each such source channel becomes an inherited declaration of a private copy of the
+/// native bank (Parhelion `custom_runtime::channels`). Aim-visibility locals read another
+/// namespace's parent and are left to the native bank.
+fn weapon_channels(
+    source: &Source,
+    native: &mut Reader,
+    export: &Value,
+    rig: &Value,
+) -> Result<Value> {
+    let entity = u32::from_str_radix(
+        export["runtime"]["runtime_entity"]
+            .as_str()
+            .context("Source runtime entity")?,
+        16,
+    )?;
+    let mut wanted = BTreeSet::new();
+    let mut source_banks = Vec::new();
+    for component in export["runtime"]["components"]
+        .as_array()
+        .context("Source runtime components")?
+    {
+        if component["class"].as_u64() != Some(0x808008F6)
+            || component["entity"].as_u64() != Some(u64::from(entity))
+        {
+            continue;
+        }
+        let owner = u32::try_from(component["owner"].as_u64().context("Source bank owner")?)?;
+        let p = source.read(owner)?;
+        let definition = p.pointer(24)?;
+        ensure!(
+            p.u32(definition - 4)? == 0x808008F6,
+            "Source weapon bank definition differs"
+        );
+        let names = p
+            .array(definition + crate::d1_roi::platform::bank(0xD8), 112, None)?
+            .into_iter()
+            .map(|at| p.u32(at))
+            .collect::<Result<Vec<_>>>()?;
+        for row in p.array(definition + crate::d1_roi::platform::bank(0x108), 12, None)? {
+            let (namespace, parent, index) = (p.u32(row)?, p.u32(row + 4)?, p.u32(row + 8)?);
+            let local = *names
+                .get(index as usize)
+                .context("Source inherited channel index")?;
+            if namespace == 0x811C9DC5 && parent == local {
+                wanted.insert(local);
+            }
+        }
+        source_banks.push(format!("{owner:08X}"));
+    }
+    if wanted.is_empty() {
+        return Ok(json!({"status":"none"}));
+    }
+    let runtime = rig["runtime_entity"]
+        .as_str()
+        .context("Native runtime entity")?;
+    let banks = rig["components"]
+        .as_array()
+        .context("Native runtime components")?
+        .iter()
+        .filter(|c| {
+            c["entity"].as_str() == Some(runtime) && c["class"].as_str() == Some("80809790")
+        })
+        .filter_map(|c| c["owner"].as_str())
+        .collect::<BTreeSet<_>>();
+    let [bank] = banks.into_iter().collect::<Vec<_>>()[..] else {
+        return Ok(json!({"status":"native_bank_ambiguous","source_banks":source_banks}));
+    };
+    let tag = u32::from_str_radix(bank, 16)?;
+    let p = native.tag(tag, Some(0x80809C36))?;
+    let definition = p.pointer(24)?;
+    let declared = p
+        .array(definition + 0xD8, 112, Some(0x808097A1))?
+        .into_iter()
+        .map(|at| p.u32(at))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let missing = wanted
+        .into_iter()
+        .filter(|name| !declared.contains(name))
+        .map(|name| format!("{name:08X}"))
+        .collect::<Vec<_>>();
+    Ok(if missing.is_empty() {
+        json!({"status":"complete","native_bank":bank,"source_banks":source_banks})
+    } else {
+        json!({"status":"inherited","native_bank":bank,"source_banks":source_banks,"inherited":missing})
+    })
+}
+
+/// The named events (hash text) the converted clips in `reports` fire, each with its count.
+fn fired_named_events(reports: &[&Value]) -> BTreeMap<String, usize> {
+    fn fired(value: &Value, out: &mut BTreeMap<String, usize>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(hash) = map.get("named_event").and_then(Value::as_str) {
+                    *out.entry(hash.to_owned()).or_default() += 1;
+                }
+                map.values().for_each(|v| fired(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| fired(v, out)),
+            _ => {}
+        }
+    }
+    let mut events = BTreeMap::new();
+    reports.iter().for_each(|report| fired(report, &mut events));
+    events
+}
+
+/// The named events the converted clips in `reports` fire that no named audio group of the
+/// native runtime (`rig["audio"]`, after the named audio route) answers, each with its clips'
+/// count: a named event dispatches by hash, so these play nothing. Events the named audio
+/// route (`audio`) adds answer too, and events the source's own groups leave silent are silent
+/// in the source as well and are left out.
+fn unanswered_named_events(reports: &[&Value], rig: &Value, audio: &Value) -> Value {
+    let events = fired_named_events(reports);
+    let answered = rig["audio"]["named_groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["events"].as_array().into_iter().flatten())
+        .filter_map(|event| event["hash"].as_str())
+        .chain(
+            audio["source_routing"]["named_groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|group| group["silent_events"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str),
+        )
+        .chain(
+            audio["added_events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|event| event["hash"].as_str()),
+        )
+        .collect::<BTreeSet<_>>();
+    json!(
+        events
+            .into_iter()
+            .filter(|(hash, _)| !answered.contains(hash.as_str()))
+            .map(|(hash, count)| json!({"hash":hash,"events":count}))
+            .collect::<Vec<_>>()
+    )
+}
+
 /// The Shadowkeep inventory slot and ammunition of a Rise of Iron weapon in its source `slot`,
 /// the client definition's `+18` byte, with damage type `damage`. Rise of Iron's primary, special
 /// and heavy slots, 6, 7 and 8, give the ammunition whatever the base fires, so primary exotics
@@ -350,7 +501,7 @@ impl Source {
                 }
             };
         progress("Converting named audio…".into());
-        let named_audio = crate::d1_roi::audio::prepare_named(
+        let mut named_audio = crate::d1_roi::audio::prepare_named(
             self,
             &source["runtime"],
             &mut assembly.native,
@@ -403,6 +554,21 @@ impl Source {
                 first_person_animation["character_reason"] = json!(format!("{error:#}"));
             }
         }
+        // Clip events whose native cue is a shell play the source cue (PS4).
+        if crate::d1_roi::platform::ps4()
+            && first_person_animation["first_person_status"] == "linked"
+            && let Err(error) = crate::d1_roi::audio::add_clip_events(
+                self,
+                &mut assembly.native,
+                &native_rig,
+                &mut named_audio,
+                &first_person_animation["first_person"],
+                &directory,
+            )
+        {
+            crate::cancellation::check()?;
+            named_audio["clip_events_error"] = json!(format!("{error:#}"));
+        }
         assembly.audio_assets = runtime_animation
             .as_object_mut()
             .and_then(|v| v.remove("audio_assets"));
@@ -414,6 +580,18 @@ impl Source {
             &mut assembly.native,
             donor,
         )?)?;
+        if crate::d1_roi::platform::ps4() {
+            // A named audio route that failed early never read the native groups, which still
+            // answer the clips' events.
+            if native_rig["audio"].is_null() {
+                crate::tiger::audio::add_to_rig(&mut assembly.native, &mut native_rig, false)?;
+            }
+            named_audio["unanswered_clip_events"] = unanswered_named_events(
+                &[&first_person_animation, &runtime_animation],
+                &native_rig,
+                &named_audio,
+            );
+        }
         let limitations = weapon_limitations(
             &runtime_animation,
             &first_person_animation,
@@ -449,6 +627,13 @@ impl Source {
         }
         if let Some(effect) = firing_effect {
             graph["firing_effect"] = effect;
+        }
+        // Source channels the perks feed reach the private weapon bank (PS4).
+        if crate::d1_roi::platform::ps4() {
+            graph["weapon_channels"] =
+                weapon_channels(self, &mut assembly.native, &source, &native_rig).unwrap_or_else(
+                    |error| json!({"status":"error","reason":format!("{error:#}")}),
+                );
         }
         // Shadowkeep's Kinetic slot icons face the other way from Rise of Iron's, so the icon of
         // a weapon assigned that slot is mirrored. A slot the source leaves open is the donor's

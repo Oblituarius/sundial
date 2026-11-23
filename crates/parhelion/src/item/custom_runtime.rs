@@ -9,6 +9,8 @@ pub(in crate::item) mod audio;
 mod banks;
 mod barrel;
 pub(in crate::item) mod bundled;
+#[cfg(feature = "d2-model-importer")]
+pub(in crate::item) mod channels;
 pub(crate) use barrel::{BarrelDefaults, barrel_defaults};
 #[cfg(feature = "d2-model-importer")]
 pub(in crate::item) mod crosshair;

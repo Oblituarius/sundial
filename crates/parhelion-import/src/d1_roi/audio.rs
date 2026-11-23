@@ -7,7 +7,7 @@ use crate::tiger::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 mod routing;
-pub(super) use routing::prepare as prepare_named;
+pub(super) use routing::{add_clip_events, prepare as prepare_named};
 
 struct Cue {
     events: [u32; 2],

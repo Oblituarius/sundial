@@ -157,10 +157,15 @@ pub(in crate::item) fn load(graph: &Inputs) -> AuthoringResult<Option<ImportedAu
                 .join(", ")
         )));
     }
+    // Added events are source events the stock group lacks, inserted before their sounds are
+    // replaced like the matched ones.
     let events = audio["matched_events"]
         .as_array()
+        .into_iter()
+        .chain(audio["added_events"].as_array())
+        .flatten()
         .cloned()
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
     let firing = audio["firing_events"]
         .as_array()
         .cloned()
@@ -456,6 +461,109 @@ fn sound_row(group: &[u8], event_hash: u32, native_sound: u32) -> AuthoringResul
     )))
 }
 
+/// Appends native array rows (`count` rows built by `rows` at their start) to `payload`, after
+/// the array marker and header, and returns where the rows start.
+fn append_rows(
+    payload: &mut Vec<u8>,
+    class: u32,
+    count: usize,
+    rows: impl FnOnce(usize) -> Vec<u8>,
+) -> usize {
+    let start = (payload.len() + 0x23) & !0xF;
+    payload.resize(start - 0x14, 0);
+    payload.extend_from_slice(&0x8080_9FBDu32.to_le_bytes());
+    payload.extend_from_slice(&(count as u64).to_le_bytes());
+    payload.extend_from_slice(&u64::from(class).to_le_bytes());
+    let bytes = rows(start);
+    payload.extend_from_slice(&bytes);
+    start
+}
+
+/// Inserts `added` source events into a stock event group in hash order, as the native groups
+/// store them. Each takes one sound row copied from its template event's native sound (its
+/// trigger and acoustic settings), which the matched-event pass then points at the source cue.
+/// The event array moves to the end of the group; existing rows keep their sound arrays.
+fn insert_events(group: &mut Vec<u8>, added: &[&Value]) -> AuthoringResult<()> {
+    let payload = Payload(group.clone());
+    let target = |field: usize| -> AuthoringResult<usize> {
+        payload
+            .pointer(field)
+            .map_err(|error| invalid(format!("Imported audio event group: {error:#}")))
+    };
+    let read_u64 = |at: usize| -> AuthoringResult<u64> {
+        group
+            .get(at..at + 8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            .ok_or_else(|| invalid("Imported audio event group is truncated"))
+    };
+    // (hash, second word, sound count, absolute sound array header)
+    let mut entries = Vec::new();
+    for row in array(group, 8, 0x18, 0x8080_902F)? {
+        let count = read_u64(row + 8)?;
+        let header = if count == 0 { 0 } else { target(row + 0x10)? };
+        entries.push((word(group, row)?, word(group, row + 4)?, count, header));
+    }
+    let mut copies = Vec::new();
+    for event in added {
+        let hash = hex(&event["hash"], "added event hash")?;
+        if let Some(index) = entries.iter().position(|entry| entry.0 == hash) {
+            // A native placeholder whose sound rows name no sound (`FFFFFFFF`, no event path)
+            // plays nothing, so the importer reads it as absent. Shadowkeep's Murmur donor group
+            // `80BBAA76` declares ready part `54CA11B1` that way. The added row replaces it.
+            let (_, _, count, header) = entries[index];
+            let silent = (0..count as usize).all(|row| {
+                word(group, header + 16 + row * 0x28 + 0x18).is_ok_and(|tag| tag == u32::MAX)
+            });
+            if !silent {
+                return Err(invalid(format!(
+                    "Imported audio group already has added event 0x{hash:08X}"
+                )));
+            }
+            entries.remove(index);
+        }
+        let template = hex(&event["template_event"], "added event template")?;
+        let native = hex(
+            &event["native_sounds"][0]["tag"],
+            "added event template sound",
+        )?;
+        let (row, _) = sound_row(group, template, native)?;
+        let path = target(row + 0x10)?;
+        copies.push((hash, group[row..row + 0x28].to_vec(), path));
+    }
+    for (hash, mut sound, path) in copies {
+        let start = append_rows(group, 0x8080_9033, 1, |start| {
+            let delta = path as i64 - (start + 0x10) as i64;
+            sound[0x10..0x18].copy_from_slice(&delta.to_le_bytes());
+            sound
+        });
+        entries.push((hash, 0, 1, start - 16));
+    }
+    entries.sort_by_key(|entry| entry.0);
+    let count = entries.len();
+    let start = append_rows(group, 0x8080_902F, count, |start| {
+        let mut rows = Vec::with_capacity(count * 0x18);
+        for (index, (hash, second, sounds, header)) in entries.iter().enumerate() {
+            let field = start + index * 0x18 + 0x10;
+            rows.extend_from_slice(&hash.to_le_bytes());
+            rows.extend_from_slice(&second.to_le_bytes());
+            rows.extend_from_slice(&sounds.to_le_bytes());
+            let delta = if *sounds == 0 {
+                0
+            } else {
+                *header as i64 - field as i64
+            };
+            rows.extend_from_slice(&delta.to_le_bytes());
+        }
+        rows
+    });
+    group[8..16].copy_from_slice(&(count as u64).to_le_bytes());
+    let delta = (start - 16) as i64 - 16;
+    group[16..24].copy_from_slice(&delta.to_le_bytes());
+    let len = group.len() as u64;
+    group[..8].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
 fn rename_path(group: &mut Vec<u8>, row: usize, old_path: &str, name: &str) -> AuthoringResult<()> {
     let slash = old_path
         .rfind(['\\', '/'])
@@ -610,6 +718,19 @@ fn private_sound(
     })
 }
 
+/// Gives a 0x30-byte shell cue the empty media array header of a full cue: the array's relative
+/// pointer at `+0x20` (to `+0x40`), its marker before the header, and the media class at `+0x48`.
+/// The counts at `+0x18`/`+0x40` stay 0 until media are added.
+fn expand_shell(cue: &mut Vec<u8>) -> AuthoringResult<()> {
+    if cue.len() != 0x30 {
+        return Err(invalid("Audio shell cue has another size"));
+    }
+    cue.resize(0x50, 0);
+    cue[0x20..0x28].copy_from_slice(&0x20u64.to_le_bytes());
+    put(cue, 0x3C, 0x8080_9FBD)?;
+    put(cue, 0x48, 0x8080_0014)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_sound(
     manager: &PackageManager,
@@ -623,7 +744,14 @@ fn emit_sound(
     media: &mut Media<'_>,
 ) -> AuthoringResult<u32> {
     let native_tag = hex(&native["tag"], "native sound")?;
-    let stock_sound = stock(manager, native_tag, SOUND_CLASS, "sound")?;
+    let mut stock_sound = stock(manager, native_tag, SOUND_CLASS, "sound")?;
+    // A shell cue (no media array; its bank plays an object of another bank) keeps its settings
+    // and takes the source media, so it gains the media array header a full cue has. The import
+    // names a stock medium to allocate the new media from.
+    let shell = stock_sound.len() == 0x30 && native.get("media_template").is_some();
+    if shell {
+        expand_shell(&mut stock_sound)?;
+    }
     let source_media = list(&source["media"], "source media")?;
     let source_ids = list(&source["media_ids"], "source media IDs")?;
     let native_media = list(&native["media"], "native media")?;
@@ -642,7 +770,7 @@ fn emit_sound(
     if source_media.is_empty()
         || source_media.len() != source_ids.len()
         || native_media.len() != native_count
-        || native_count == 0
+        || (native_count == 0) != shell
     {
         return Err(invalid(format!(
             "Imported audio sound layouts differ: {} source media with {} IDs, {} native media \
@@ -668,7 +796,11 @@ fn emit_sound(
             .as_str()
             .ok_or_else(|| invalid("Source media tag missing"))?;
         let source_id = hex(media_id, "source media ID")?;
-        let template = hex(&native_media[index.min(native_count - 1)], "native media")?;
+        let template = if shell {
+            hex(&native["media_template"], "native media template")?
+        } else {
+            hex(&native_media[index.min(native_count - 1)], "native media")?
+        };
         let entry = manager
             .get_entry(TagHash(template))
             .ok_or_else(|| invalid("Native media entry missing"))?;
@@ -863,6 +995,14 @@ pub(in crate::item) fn author(
         media.borrowed();
         let mut remap = BTreeMap::new();
         let mut group = stock(manager, group_tag, GROUP_CLASS, "event group")?;
+        let added = events
+            .iter()
+            .copied()
+            .filter(|event| event["added"] == true)
+            .collect::<Vec<_>>();
+        if !added.is_empty() {
+            insert_events(&mut group, &added)?;
+        }
         for event in events {
             let hash = hex(&event["hash"], "event hash")?;
             let sources = event["sounds"]
@@ -1056,6 +1196,147 @@ mod tests {
     #[test]
     fn wwise_event_name_uses_fnv1() {
         assert_eq!(fnv1("auto_suros_ready2"), 0x8517_4761);
+    }
+
+    /// A stock-shaped event group: events 0x10 and 0x30, one sound each.
+    fn synthetic_group() -> Vec<u8> {
+        let mut group = vec![0u8; 24];
+        let path = group.len();
+        group.extend_from_slice(b"content\\audio\\x\\part.wwise_event\0");
+        let mut headers = Vec::new();
+        for tag in [0xAAAAu32, 0xCCCC] {
+            let start = append_rows(&mut group, 0x8080_9033, 1, |start| {
+                let mut row = vec![0u8; 0x28];
+                row[..4].copy_from_slice(&0x0003_0000u32.to_le_bytes());
+                row[8..12].copy_from_slice(&0x811C_9DC5u32.to_le_bytes());
+                let delta = path as i64 - (start + 0x10) as i64;
+                row[0x10..0x18].copy_from_slice(&delta.to_le_bytes());
+                row[0x18..0x1C].copy_from_slice(&tag.to_le_bytes());
+                row
+            });
+            headers.push(start - 16);
+        }
+        let start = append_rows(&mut group, 0x8080_902F, 2, |start| {
+            let mut rows = Vec::new();
+            for (index, (hash, header)) in [(0x10u32, headers[0]), (0x30, headers[1])]
+                .into_iter()
+                .enumerate()
+            {
+                rows.extend_from_slice(&hash.to_le_bytes());
+                rows.extend_from_slice(&0u32.to_le_bytes());
+                rows.extend_from_slice(&1u64.to_le_bytes());
+                let field = start + index * 0x18 + 0x10;
+                rows.extend_from_slice(&(header as i64 - field as i64).to_le_bytes());
+            }
+            rows
+        });
+        group[8..16].copy_from_slice(&2u64.to_le_bytes());
+        group[16..24].copy_from_slice(&((start - 16) as i64 - 16).to_le_bytes());
+        let len = group.len() as u64;
+        group[..8].copy_from_slice(&len.to_le_bytes());
+        group
+    }
+
+    #[test]
+    fn expanded_shell_cue_has_the_full_cue_layout() {
+        fn words(values: &[u32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        // Stock Shadowkeep shell 80BBE484 (No Land Beyond bolt 1) and full cue 80BBE36F.
+        let mut shell = words(&[
+            0x30,
+            0,
+            0x107C_B05E,
+            0x811C_9DC5,
+            0x80C1_3F58,
+            0x80BB_E483,
+            0,
+            0,
+            0,
+            0,
+            0x80FE_B827,
+            0,
+        ]);
+        let full = words(&[
+            0x5C,
+            0,
+            0xF3E1_D327,
+            0x811C_9DC5,
+            0x80BD_0939,
+            0x80BB_E36E,
+            3,
+            0,
+            0x20,
+            0,
+            0x80FE_B827,
+            0,
+            0,
+            0,
+            0,
+            0x8080_9FBD,
+            3,
+            0,
+            0x8080_0014,
+            0,
+        ]);
+        expand_shell(&mut shell).unwrap();
+        assert_eq!(shell.len(), 0x50);
+        // Equal outside the size, event, settings, bank and media counts.
+        for at in (0..0x50)
+            .step_by(4)
+            .filter(|at| ![0, 8, 0x10, 0x14, 0x18, 0x40].contains(at))
+        {
+            assert_eq!(shell[at..at + 4], full[at..at + 4], "word +{at:02X}");
+        }
+        assert_eq!(word(&shell, 0x10).unwrap(), 0x80C1_3F58);
+        assert!(expand_shell(&mut shell).is_err());
+    }
+
+    #[test]
+    fn added_event_is_inserted_in_hash_order_with_its_template_sound() {
+        let mut group = synthetic_group();
+        let added = serde_json::json!({"hash":"00000020","added":true,"template_event":"00000010",
+            "native_sounds":[{"tag":"0000AAAA"}]});
+        insert_events(&mut group, &[&added]).unwrap();
+        let hashes = array(&group, 8, 0x18, 0x8080_902F)
+            .unwrap()
+            .into_iter()
+            .map(|row| word(&group, row).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(hashes, [0x10, 0x20, 0x30]);
+        let (_, path) = sound_row(&group, 0x20, 0xAAAA).unwrap();
+        assert_eq!(path, "content\\audio\\x\\part.wwise_event");
+        // Existing events keep their sounds.
+        assert!(sound_row(&group, 0x10, 0xAAAA).is_ok());
+        assert!(sound_row(&group, 0x30, 0xCCCC).is_ok());
+        assert_eq!(
+            u64::from_le_bytes(group[..8].try_into().unwrap()),
+            group.len() as u64
+        );
+        // A repeated event is refused.
+        assert!(insert_events(&mut group, &[&added]).is_err());
+    }
+
+    #[test]
+    fn added_event_replaces_a_silent_native_placeholder() {
+        let mut group = synthetic_group();
+        // Event 0x30's only sound row names no sound, like Murmur donor `80BBAA76` `54CA11B1`.
+        let (row, _) = sound_row(&group, 0x30, 0xCCCC).unwrap();
+        group[row + 0x18..row + 0x1C].copy_from_slice(&u32::MAX.to_le_bytes());
+        let added = serde_json::json!({"hash":"00000030","added":true,"template_event":"00000010",
+            "native_sounds":[{"tag":"0000AAAA"}]});
+        insert_events(&mut group, &[&added]).unwrap();
+        let hashes = array(&group, 8, 0x18, 0x8080_902F)
+            .unwrap()
+            .into_iter()
+            .map(|row| word(&group, row).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(hashes, [0x10, 0x30]);
+        assert!(sound_row(&group, 0x30, 0xAAAA).is_ok());
+        // A playing native event is still refused.
+        let playing = serde_json::json!({"hash":"00000010","added":true,"template_event":"00000030",
+            "native_sounds":[{"tag":"0000AAAA"}]});
+        assert!(insert_events(&mut group, &[&playing]).is_err());
     }
 
     #[test]

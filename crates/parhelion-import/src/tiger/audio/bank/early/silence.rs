@@ -1,13 +1,22 @@
 //! Silence sources reference a private FxCustom preset rather than a media resource.
+//!
+//! SoundSeed Woosh sources (Rise of Iron PS4, The Chaperone's bank `80AA3BBA`) store the same
+//! source record with their own plugin: a generator preset in place of media.
 use super::*;
 
 pub(super) const PLUGIN: u32 = 0x00650002;
 
-pub(super) fn source(r: &mut Read<'_>, w: &mut Write, presets: &BTreeMap<u32, u32>) -> Result<()> {
+/// `plugin` is the source's generator plugin: silence, or a plugin `effect::generator` converts.
+pub(super) fn source(
+    r: &mut Read<'_>,
+    w: &mut Write,
+    presets: &BTreeMap<u32, u32>,
+    plugin: u32,
+) -> Result<()> {
     ensure!(r.u32()? == 0, "early silence source cannot stream media");
     let preset = r.u32()?;
     ensure!(
-        presets.get(&preset) == Some(&PLUGIN),
+        presets.get(&preset) == Some(&plugin),
         "early silence source needs a matching local FxCustom preset"
     );
     ensure!(
@@ -18,7 +27,7 @@ pub(super) fn source(r: &mut Read<'_>, w: &mut Write, presets: &BTreeMap<u32, u3
     // Version 89 has a UInt32 mode and separate file/offset fields. Version 113
     // narrows the mode and removes those empty fields. The source ID names the
     // generator preset, so it joins the object namespace and never the media map.
-    w.u32(PLUGIN);
+    w.u32(plugin);
     w.u8(0);
     w.reference(preset, Kind::Object);
     w.u32(0);

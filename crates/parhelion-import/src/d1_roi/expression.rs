@@ -419,17 +419,30 @@ impl Program {
     /// operation. Arithmetic follows the native interpreter (as `src/expression.rs` in the
     /// application crate): operands in push order, `right` the most recent.
     pub(super) fn constant_outputs(&self, values: &[u8]) -> Option<Vec<[f32; 4]>> {
-        self.outputs(values, false)
+        self.outputs(values, false, &mut None, &mut 0)
     }
 
     /// [`Self::constant_outputs`] for a program that also binds textures and samplers, which
     /// leave the vector outputs alone: a texture or sampler load (3F, 4C) pushes a placeholder
     /// that its binding (47, 49) pops.
-    pub(super) fn bound_outputs(&self, values: &[u8]) -> Option<Vec<[f32; 4]>> {
-        self.outputs(values, true)
+    /// An object (4D) or global (4E) channel input, or a frame or scope scalar (3C), reads zero,
+    /// the value of a channel nothing publishes, and counts in `objects`. `stop` receives the first operation the evaluation does not support.
+    pub(super) fn bound_outputs(
+        &self,
+        values: &[u8],
+        stop: &mut Option<u8>,
+        objects: &mut usize,
+    ) -> Option<Vec<[f32; 4]>> {
+        self.outputs(values, true, stop, objects)
     }
 
-    fn outputs(&self, values: &[u8], bindings: bool) -> Option<Vec<[f32; 4]>> {
+    fn outputs(
+        &self,
+        values: &[u8],
+        bindings: bool,
+        stop: &mut Option<u8>,
+        objects: &mut usize,
+    ) -> Option<Vec<[f32; 4]>> {
         let vector = |bytes: &[u8]| -> [f32; 4] {
             std::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
         };
@@ -467,6 +480,124 @@ impl Program {
                         _ => a[i].max(b[i]),
                     }));
                 }
+                // The rest of the shared arithmetic (the application's `src/expression.rs`),
+                // for programs with bindings only, so constant folding keeps its vocabulary.
+                0x05 | 0x06 | 0x0A..=0x0F if bindings => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    stack.push(match op {
+                        0x05 => std::array::from_fn(|i| a[i] * b[i]),
+                        0x06 => std::array::from_fn(|i| a[i] + b[i]),
+                        0x0A => std::array::from_fn(|i| f32::from(a[i] <= b[i])),
+                        0x0B => [(a[0] * b[0] + a[2] * b[2]) + (a[1] * b[1] + a[3] * b[3]); 4],
+                        0x0C => [a[0], b[0], b[1], b[2]],
+                        0x0D => [a[0], a[1], b[0], b[1]],
+                        0x0E => [a[0], a[1], a[2], b[0]],
+                        // One cubic (the right operand's four coefficients) at each lane's time.
+                        _ => a.map(|t| (b[0] * t + b[1]) * (t * t) + (b[2] * t + b[3])),
+                    });
+                }
+                0x14 if bindings => {
+                    let c = stack.pop()?;
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    stack.push(std::array::from_fn(|i| {
+                        let width = a[i] - b[i];
+                        let weight = if width.abs() > 0.0001 {
+                            ((c[i] - b[i]) / width).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        (3.0 - 2.0 * weight) * (weight * weight)
+                    }));
+                }
+                0x07 | 0x16..=0x1A | 0x1E | 0x1F | 0x24 | 0x25 | 0x26 if bindings => {
+                    let v = stack.pop()?;
+                    let turn = |x: f32| (x * std::f32::consts::TAU).sin();
+                    stack.push(match op {
+                        0x07 => lanes(&|x| f32::from(x == 0.0), v),
+                        0x16 => lanes(&|x| if x == 0.0 { x } else { x.signum() }, v),
+                        0x17 => lanes(&f32::floor, v),
+                        0x18 => lanes(&f32::ceil, v),
+                        0x19 => lanes(&f32::round_ties_even, v),
+                        0x1A => lanes(&|x| x - x.floor(), v),
+                        0x1E => lanes(&turn, v),
+                        0x1F => lanes(&|x| turn(x + 0.25), v),
+                        0x24 => lanes(&f32::exp2, v),
+                        0x25 => lanes(&f32::log2, v),
+                        _ => [(v[0] * v[0] + v[2] * v[2] + v[1] * v[1] + v[3] * v[3]).sqrt(); 4],
+                    });
+                }
+                0x1B | 0x1C | 0x20 | 0x27 if bindings => {
+                    let v = stack.pop()?;
+                    let turn = |x: f32| (x * std::f32::consts::TAU).sin();
+                    stack.push(match op {
+                        0x1B | 0x1C => {
+                            let squares = v.map(|x| x * x);
+                            let length = if op == 0x1C {
+                                (squares[0] + squares[1] + squares[2]).sqrt()
+                            } else {
+                                squares.iter().sum::<f32>().sqrt()
+                            };
+                            if length == 0.0 {
+                                [0.0; 4]
+                            } else {
+                                v.map(|x| x / length)
+                            }
+                        }
+                        0x20 => [turn(v[0]), turn(v[0] + 0.25), turn(v[1]), turn(v[1] + 0.25)],
+                        _ => lanes(&|x| (x - x.round_ties_even()).abs() * 2.0, v),
+                    });
+                }
+                0x22 if bindings => {
+                    let mask = *self.code.get(at)?;
+                    at += 1;
+                    let v = stack.pop()?;
+                    stack.push(std::array::from_fn(|i| {
+                        v[usize::from((mask >> (6 - 2 * i)) & 3)]
+                    }));
+                }
+                // Curves over constant rows: linear (35, 36 clamped), splines (37, 38 and 39
+                // with a fallback below the first knot) and gradients (3A, 3B).
+                0x35..=0x3B if bindings => {
+                    let index = usize::from(*self.code.get(at)?);
+                    at += 1;
+                    let count = match op {
+                        0x35 | 0x36 => 2,
+                        0x37 => 5,
+                        0x38 | 0x39 => 10,
+                        0x3A => 6,
+                        _ => 11,
+                    };
+                    let rows = (index..index + count)
+                        .map(|row| self.constants.get(row * 16..row * 16 + 16).map(vector))
+                        .collect::<Option<Vec<_>>>()?;
+                    let input = stack.pop()?;
+                    let value = match op {
+                        0x35 | 0x36 => std::array::from_fn(|i| {
+                            let value = rows[0][i] + (rows[1][i] - rows[0][i]) * input[i];
+                            if op == 0x36 {
+                                value.clamp(0.0, 1.0)
+                            } else {
+                                value
+                            }
+                        }),
+                        0x37 | 0x38 => spline(input, &rows, None)?,
+                        0x39 => {
+                            let fallback = stack.pop()?;
+                            spline(input, &rows, Some(fallback))?
+                        }
+                        _ => gradient(input, &rows)?,
+                    };
+                    stack.push(value);
+                }
+                // Object (4D) and global (4E) channel inputs, and frame or scope scalars (3C,
+                // time among them).
+                0x4D | 0x4E | 0x3C if bindings => {
+                    at += if op == 0x3C { 2 } else { 1 };
+                    *objects += 1;
+                    stack.push([0.0; 4]);
+                }
                 0x10..=0x13 => {
                     let c = stack.pop()?;
                     let b = stack.pop()?;
@@ -499,7 +630,10 @@ impl Program {
                     at += 1;
                     stack.pop()?;
                 }
-                _ => return None,
+                _ => {
+                    *stop = Some(op);
+                    return None;
+                }
             }
         }
         (stack.is_empty() && outputs.iter().flatten().all(|v| v.is_finite())).then_some(outputs)
@@ -844,4 +978,91 @@ fn translate_in(
         }
     }
     Ok(result)
+}
+
+/// The native spline of the shared expression arithmetic (the application's
+/// `src/expression/math.rs`): one or two groups of cubic coefficients, then their knots.
+fn spline(input: [f32; 4], rows: &[[f32; 4]], fallback: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    let groups = match rows.len() {
+        5 => 1,
+        10 => 2,
+        _ => return None,
+    };
+    let knots = &rows[groups * 4..];
+    let ordered = knots.iter().flatten().copied().collect::<Vec<_>>();
+    if ordered.windows(2).any(|pair| pair[0] > pair[1]) {
+        return None;
+    }
+    let evaluate = |group: usize| {
+        let base = group * 4;
+        let active: [bool; 4] = std::array::from_fn(|i| knots[group][i] <= input[i]);
+        let bits = (0..4).fold(0, |bits, lane| {
+            if active[lane] == active.get(lane + 1).copied().unwrap_or(false) {
+                return bits;
+            }
+            let time = input[lane];
+            let high = rows[base][lane] * time + rows[base + 1][lane];
+            let low = rows[base + 2][lane] * time + rows[base + 3][lane];
+            bits ^ (high * (time * time) + low).to_bits()
+        });
+        [f32::from_bits(bits); 4]
+    };
+    Some(if groups == 2 && input[0] >= knots[1][0] {
+        evaluate(1)
+    } else if let Some(value) = fallback.filter(|_| input[0] < knots[0][0]) {
+        value
+    } else {
+        evaluate(0)
+    })
+}
+
+/// The native gradient of the shared expression arithmetic: a base row, one or two groups of
+/// four channel rows, then their segment bounds.
+fn gradient(input: [f32; 4], rows: &[[f32; 4]]) -> Option<[f32; 4]> {
+    let groups = match rows.len() {
+        6 => 1,
+        11 => 2,
+        _ => return None,
+    };
+    let knots = rows[1 + groups * 4..]
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    if knots.windows(2).any(|pair| pair[0] > pair[1]) {
+        return None;
+    }
+    let segment = |input: f32, start: f32, end: f32| {
+        let width = end - start;
+        if width.abs() > 0.0001 {
+            ((input - start) / width).clamp(0.0, 1.0)
+        } else {
+            f32::from(input >= start)
+        }
+    };
+    let weights = (0..groups)
+        .map(|group| {
+            std::array::from_fn::<_, 4, _>(|lane| {
+                let index = group * 4 + lane;
+                segment(
+                    input[lane],
+                    knots[index],
+                    knots.get(index + 1).copied().unwrap_or(1.0),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut result = rows[0];
+    for (channel, value) in result.iter_mut().enumerate() {
+        let terms: [f32; 4] = std::array::from_fn(|lane| {
+            let low = rows[1 + channel][lane] * weights[0][lane];
+            if groups == 2 {
+                low + rows[5 + channel][lane] * weights[1][lane]
+            } else {
+                low
+            }
+        });
+        *value += (terms[0] + terms[2]) + (terms[1] + terms[3]);
+    }
+    Some(result)
 }

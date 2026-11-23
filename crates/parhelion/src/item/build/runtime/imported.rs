@@ -20,6 +20,7 @@ pub(super) struct Runtime {
     inputs: Vec<crate::weapon::input::Input>,
     timing: Option<crate::weapon::input::timing::Timing>,
     projectile: Option<crate::weapon::behavior::imported::Prepared>,
+    channels: Option<crate::item::custom_runtime::channels::WeaponChannels>,
 }
 
 impl Runtime {
@@ -38,6 +39,7 @@ impl Runtime {
             || !self.inputs.is_empty()
             || self.timing.is_some()
             || self.projectile.is_some()
+            || self.channels.is_some()
     }
 
     /// Reads each part from `donor`'s imported graph, all empty for a weapon without one.
@@ -60,6 +62,7 @@ impl Runtime {
             inputs: Vec::new(),
             timing: None,
             projectile: None,
+            channels: None,
         };
         let mut directories = BTreeSet::new();
         if let Some(reference) = donor.weapon.overrides.imported_graph.as_ref() {
@@ -84,6 +87,7 @@ impl Runtime {
                 inputs: crate::weapon::input::imported(graph.value())?,
                 timing: crate::weapon::input::timing::imported(graph.value())?,
                 projectile: crate::weapon::behavior::imported::load(graph.value())?,
+                channels: crate::item::custom_runtime::channels::load(graph)?,
             };
             if let Some(audio) = loaded.audio.as_mut() {
                 audio.set_item(donor.weapon.identity.item_hash);
@@ -431,6 +435,10 @@ impl Runtime {
         animation_cache: &mut super::cache::AnimationCache,
         symbols: &BTreeMap<String, TagHash>,
     ) -> AuthoringResult<()> {
+        // Source channels the perks feed join a private copy of the weapon's bank.
+        if let Some(channels) = &self.channels {
+            crate::item::custom_runtime::channels::author(manager, channels, entity, allocator, tags)?;
+        }
         let mut stream = crate::asset_packages::stream::Stream::new(assets.packages)?;
         // Media an earlier sound of the build allocated are shared through the content record the
         // clips use, which cached runtimes replay against.

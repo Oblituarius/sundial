@@ -19,6 +19,13 @@
 //! `80B4FCD1` define the same object with the identical block, no media and no RTPC rows. Its RTPC
 //! parameter numbers have no established correspondence between the versions, so a source row
 //! refuses the effect.
+//!
+//! On Rise of Iron PS4, also the SoundSeed Woosh generator (`0x78`, source type 2) that a plugin
+//! source names. Its parameter block varies in size with its curves (153 to 429 bytes in both
+//! games). The Chaperone's bank `80AA3BBA` holds presets `3F257DEA`, `2C2F1577` and `1821F9EF`.
+//! Shadowkeep's bank `80BBE0D8` defines the same three objects with identical blocks, and all 12
+//! Rise of Iron Woosh presets whose IDs Shadowkeep also defines match it byte for byte
+//! (`techdump skplugins`). So the block keeps its bits. RTPC rows refuse the preset.
 use super::*;
 
 /// McDSP ML1 (company `0x100`, plugin `0x6E`, effect type 3).
@@ -29,6 +36,13 @@ const ML1_DISTANCE_PARAMETER: u32 = 42;
 /// Audiokinetic effect `0x7E` (company 0, effect type 3).
 const BANDS: u32 = 0x007e0003;
 const BANDS_PARAMETERS: u32 = 126;
+/// Audiokinetic SoundSeed Woosh (company 0, plugin `0x78`, source type 2).
+pub(super) const WOOSH: u32 = 0x00780002;
+
+/// Whether a plugin source with this generator converts like silence.
+pub(super) fn generator(plugin: u32) -> bool {
+    plugin == silence::PLUGIN || (plugin == WOOSH && crate::d1_roi::platform::ps4())
+}
 
 pub(super) fn share_set(
     r: &mut Read<'_>,
@@ -62,7 +76,9 @@ fn record(
     let plugin = r.u32()?;
     let size = r.u32()?;
     ensure!(
-        (plugin, size) == (ML1, ML1_PARAMETERS) || (plugin, size) == (BANDS, BANDS_PARAMETERS),
+        (plugin, size) == (ML1, ML1_PARAMETERS)
+            || (plugin, size) == (BANDS, BANDS_PARAMETERS)
+            || (plugin == WOOSH && crate::d1_roi::platform::ps4()),
         "unsupported early effect plugin {plugin:08X} with {size} parameter bytes"
     );
     w.u32(plugin);
