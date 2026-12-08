@@ -307,6 +307,151 @@ impl Imported {
     }
 }
 
+/// An imported weapon's own values for the selected sword controller's attack rows: words the
+/// importer read against the donor owner it names, by offset from the controller resource, and
+/// row fields that take one of the graph's nodes (an effect entity) by symbol. Rise of Iron
+/// swords carry their source action rows this way (graph `sword_rows`).
+#[cfg(feature = "d2-model-importer")]
+pub(in crate::item) struct RowPatches {
+    owner: u32,
+    digest: String,
+    words: Vec<(usize, Vec<u8>)>,
+    symbols: Vec<(usize, String)>,
+    /// Prepared effect groups whose roots the symbol fields name: directory, fingerprint, root.
+    pub(in crate::item) groups: Vec<(std::path::PathBuf, String, String)>,
+}
+
+#[cfg(feature = "d2-model-importer")]
+impl RowPatches {
+    pub(in crate::item) fn load(graph: &serde_json::Value) -> AuthoringResult<Option<Self>> {
+        let Some(value) = graph.get("sword_rows") else {
+            return Ok(None);
+        };
+        if value["schema"] != 1 {
+            return Err(invalid("Reimport this sword's attack rows"));
+        }
+        let owner = value["source_owner"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| invalid("Imported sword rows lack their source owner"))?;
+        let digest = value["source_sha256"]
+            .as_str()
+            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| invalid("Imported sword rows lack their donor digest"))?
+            .to_owned();
+        let mut words = Vec::new();
+        let mut symbols = Vec::new();
+        for patch in value["patches"].as_array().into_iter().flatten() {
+            let offset = patch["offset"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| invalid("Imported sword row patch lacks an offset"))?;
+            if let Some(symbol) = patch["symbol"].as_str() {
+                symbols.push((offset, symbol.to_owned()));
+                continue;
+            }
+            let bytes = patch["bytes"]
+                .as_str()
+                .and_then(|text| hex::decode(text).ok())
+                .filter(|bytes| !bytes.is_empty() && bytes.len() <= 16)
+                .ok_or_else(|| invalid("Imported sword row patch has no valid bytes"))?;
+            words.push((offset, bytes));
+        }
+        if words.is_empty() && symbols.is_empty() {
+            return Err(invalid("Imported sword rows change nothing"));
+        }
+        let mut groups = Vec::new();
+        for group in value["groups"].as_array().into_iter().flatten() {
+            let text = |key: &str| {
+                group[key]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid(format!("Imported sword effect group lacks {key}")))
+            };
+            groups.push((text("directory")?.into(), text("sha256")?, text("symbol")?));
+        }
+        if symbols
+            .iter()
+            .any(|(_, symbol)| !groups.iter().any(|group| &group.2 == symbol))
+        {
+            return Err(invalid(
+                "Imported sword row names an effect group it does not list",
+            ));
+        }
+        Ok(Some(Self {
+            owner,
+            digest,
+            words,
+            symbols,
+            groups,
+        }))
+    }
+
+    /// The row patches on `entity`'s sword controller, which must still be the donor owner the
+    /// import read.
+    pub(in crate::item) fn patches(
+        &self,
+        manager: &PackageManager,
+        entity: &[u8],
+        symbols: &BTreeMap<String, TagHash>,
+    ) -> AuthoringResult<Vec<WeaponRuntimeResourcePatch>> {
+        use sha2::{Digest, Sha256};
+        let bindings = weapon_component_bindings(entity, BINDING).map_err(invalid)?;
+        let [binding] = bindings.as_slice() else {
+            return Err(invalid("Imported sword rows require one sword controller"));
+        };
+        if binding.owner_tag != self.owner || binding.concrete_class != SWORD_CLASS {
+            return Err(invalid(
+                "Imported sword rows do not match the selected gameplay donor",
+            ));
+        }
+        let owner = read_tag(manager, TagHash(self.owner), "imported sword donor")?;
+        if hex::encode(Sha256::digest(&owner)) != self.digest {
+            return Err(invalid(
+                "Sword donor changed since import. Reimport this weapon",
+            ));
+        }
+        let resource = usize::try_from(binding.resource_offset)
+            .map_err(|_| invalid("Sword resource offset overflows"))?;
+        let resource_index = u16::try_from(binding.resource_index)
+            .map_err(|_| invalid("Sword resource index overflows"))?;
+        let mut out = Vec::new();
+        let mut patch = |offset: usize, bytes: Vec<u8>| -> AuthoringResult<()> {
+            if resource
+                .checked_add(offset)
+                .and_then(|at| at.checked_add(bytes.len()))
+                .is_none_or(|end| end > owner.len())
+            {
+                return Err(invalid("Imported sword row patch lies outside its owner"));
+            }
+            out.push(WeaponRuntimeResourcePatch {
+                binding_hash: BINDING,
+                resource_index,
+                offset: u32::try_from(offset)
+                    .map_err(|_| invalid("Imported sword row offset overflows"))?,
+                bytes,
+                graph_values: Vec::new(),
+                graph_removals: Vec::new(),
+                graph_trajectories: None,
+            });
+            Ok(())
+        };
+        for (offset, bytes) in &self.words {
+            patch(*offset, bytes.clone())?;
+        }
+        for (offset, symbol) in &self.symbols {
+            let tag = symbols.get(symbol).copied().ok_or_else(|| {
+                invalid(format!(
+                    "Imported sword row asset {symbol} was not allocated"
+                ))
+            })?;
+            patch(*offset, tag.0.to_le_bytes().to_vec())?;
+        }
+        Ok(out)
+    }
+}
+
 // These are the checked relative fields of a native 80802D7B profile. Each
 // array field has its count in the preceding eight bytes. The typed object at
 // 1A8 is a direct relative reference. 110 is an optional typed reference.

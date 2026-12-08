@@ -126,18 +126,21 @@ fn human_actions(
 }
 
 impl Prepared {
+    /// Particle systems and quad materials (`sequence::quad`) the assets name, with their
+    /// classes.
     fn systems(&self) -> BTreeMap<String, u32> {
         self.nodes
             .iter()
-            .filter(|node| {
-                self.assets.iter().any(|asset| {
-                    asset
-                        .patches
-                        .iter()
-                        .any(|patch| patch.symbol == node.symbol && patch.class == 0x80806E28)
-                })
+            .filter_map(|node| {
+                self.assets
+                    .iter()
+                    .flat_map(|asset| &asset.patches)
+                    .find(|patch| {
+                        patch.symbol == node.symbol
+                            && matches!(patch.class, 0x80806E28 | 0x808071E8)
+                    })
+                    .map(|patch| (node.symbol.clone(), patch.class))
             })
-            .map(|node| (node.symbol.clone(), 0x80806E28))
             .collect()
     }
 
@@ -548,7 +551,11 @@ impl Source {
             let (graph, files) = prepared.into_parts();
             Audio { graph, files, cues }
         });
-        let external = external(&effects.shared.systems, audio.as_ref());
+        let external = external(
+            &effects.shared.systems,
+            &effects.shared.quad_materials,
+            audio.as_ref(),
+        );
         let (assets, templates) =
             assets(manager, native, pending, &symbols, dependencies, &external)?;
         let closure = dependency::validate_external(&assets, &[symbol.into()], &external)?;
@@ -908,12 +915,21 @@ fn merge_feedback(
     Ok(roots)
 }
 
-/// The particle systems and cues whose closures are checked apart from the typed assets, with
-/// their classes.
-fn external(systems: &BTreeSet<String>, audio: Option<&Audio>) -> BTreeMap<String, u32> {
+/// The particle systems, quad materials and cues whose closures are checked apart from the typed
+/// assets, with their classes.
+fn external(
+    systems: &BTreeSet<String>,
+    materials: &BTreeSet<String>,
+    audio: Option<&Audio>,
+) -> BTreeMap<String, u32> {
     systems
         .iter()
         .map(|system| (system.clone(), 0x80806E28))
+        .chain(
+            materials
+                .iter()
+                .map(|material| (material.clone(), 0x808071E8)),
+        )
         .chain(
             audio
                 .into_iter()
@@ -1028,7 +1044,7 @@ fn particle_nodes(
     let referenced = assets
         .iter()
         .flat_map(|asset| &asset.patches)
-        .filter(|patch| patch.class == 0x80806E28)
+        .filter(|patch| matches!(patch.class, 0x80806E28 | 0x808071E8))
         .map(|patch| patch.symbol.as_str())
         .collect::<BTreeSet<_>>()
         .into_iter()

@@ -348,6 +348,11 @@ pub(in crate::item) fn load(graph: &Inputs) -> AuthoringResult<Option<ImportedPa
 }
 
 impl ImportedParticles {
+    /// Whether the graph's sword route owns the donor's attack rows.
+    pub(in crate::item) fn has_sword(&self) -> bool {
+        self.sword.is_some()
+    }
+
     pub(in crate::item) fn sword_patches(
         &self,
         manager: &PackageManager,

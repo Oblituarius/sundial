@@ -320,6 +320,8 @@ struct Lowered {
     stock_plugs: Vec<String>,
     grants: Vec<Value>,
     audio_cues: BTreeSet<u32>,
+    /// The sword special the step grants, which the native sword's heavy attack carries.
+    sword_special: Option<&'static str>,
 }
 
 /// Source talent perks, by identity, that run a stock Shadowkeep perk instead of their own
@@ -717,8 +719,172 @@ fn effect(
                 selector: data.u8(at + 2)?,
             })
         }
+        // Source kind 35 `23 01 01 00 key` grants the key to the owning sword, and only the
+        // source sword's own components read it (guards 80A7E2A7..A9, specials 80A7E2A6). A PS4
+        // sword imports on a native sword runtime whose guard and heavy attack stand in, its base
+        // chosen by frame for the special (`SWORD_SPECIAL_FRAMES`), so the step states that.
+        (0x8080321D, 35)
+            if crate::d1_roi::platform::ps4() && data.bytes::<3>(at + 1)? == [1, 1, 0] =>
+        {
+            let key = data.u32(at + 4)?;
+            if let Some(special) = SWORD_SPECIAL_FRAMES.iter().find(|s| s.key == key) {
+                anyhow::bail!(
+                    "Sword special {}: the native sword's {} heavy attack stands in",
+                    special.name,
+                    special
+                        .heavy
+                        .as_ref()
+                        .map_or(special.frame_name, |heavy| heavy.frame_name)
+                );
+            }
+            if SWORD_GUARDS.contains(&key) {
+                anyhow::bail!(
+                    "Sword guard: the native sword's guard stands in (Shadowkeep guards resist no element)"
+                );
+            }
+            anyhow::bail!("Effect {class:08X} ({kind}) requires runtime translation")
+        }
         _ => anyhow::bail!("Effect {class:08X} ({kind}) requires runtime translation"),
     }
+}
+
+/// A Rise of Iron sword special heavy attack: the key its talent grants the sword (effect kind 35
+/// `23 01 01 00 key`) and the Shadowkeep sword frame whose heavy attack stands in for it.
+pub(super) struct SwordSpecial {
+    pub key: u32,
+    pub name: &'static str,
+    /// The frame's intrinsic plug hash.
+    pub frame: u32,
+    pub frame_name: &'static str,
+    /// Another frame whose grounded heavy attack the special swings instead of the base frame's.
+    pub heavy: Option<SwordHeavy>,
+}
+
+/// A grounded heavy attack taken from another sword frame: its third-person profile, whose
+/// grounded heavy clip the depleted heavy plays (`animation::character`), a stock sword
+/// controller of that frame, whose grounded heavy rows lend their action entities and strike
+/// times (`weapon::sword`), and the source human action whose own clip the full-energy heavy
+/// plays.
+pub(super) struct SwordHeavy {
+    pub frame_name: &'static str,
+    pub profile: u32,
+    pub controller: u32,
+    pub action: u32,
+}
+
+/// Each Rise of Iron special by its closest Shadowkeep frame (user mapping, 2026-11-23):
+/// Dark-Drinker's 360° spin to Vortex (Falling Guillotine), Bolt-Caster's ranged Arc disc to
+/// Caster (Temptation's Hook), Raze-Lighter's single-target uppercut to Adaptive (Negative
+/// Space), The Young Wolf's Howl's ground slam to Aggressive (Throne-Cleaver). The Young Wolf's
+/// Howl swung Rise of Iron's adaptive moveset, so it takes an Adaptive base and only the grounded
+/// heavy attack of Crown-Splitter's Aggressive Frame (user, 2026-12-03). Its full-energy heavy
+/// plays Howling Flames' own slam: Crown-Splitter's played far faster than the source's (user,
+/// 2026-12-03).
+pub(super) const SWORD_SPECIAL_FRAMES: [SwordSpecial; 4] = [
+    SwordSpecial {
+        key: 0x5765_6902,
+        name: "Supermassive Vortex",
+        frame: 0x0FB6_FA99,
+        frame_name: "Vortex Frame",
+        heavy: None,
+    },
+    SwordSpecial {
+        key: 0x5ACA_EEB4,
+        name: "Sword of Thunder",
+        frame: 0x0AF4_25C1,
+        frame_name: "Caster Frame",
+        heavy: None,
+    },
+    SwordSpecial {
+        key: 0xD4AC_11DA,
+        name: "Phoenix Uppercut",
+        frame: 0xF8AF_C186,
+        frame_name: "Adaptive Frame",
+        heavy: None,
+    },
+    SwordSpecial {
+        key: 0xA309_262E,
+        name: "Howling Flames",
+        frame: 0xF8AF_C186,
+        frame_name: "Adaptive Frame",
+        heavy: Some(SwordHeavy {
+            frame_name: "Aggressive Frame",
+            profile: 0x71FE_1567,
+            controller: 0x8152_9229,
+            action: 0x5C59_E566,
+        }),
+    },
+];
+
+/// The keys of the Arc, Void and Solar-Forged Guards.
+const SWORD_GUARDS: [u32; 3] = [0x7DA0_0027, 0x1889_8F87, 0x7685_245E];
+
+/// The sword special a source weapon's talents grant, if any: a kind 35 own-weapon key of
+/// [`SWORD_SPECIAL_FRAMES`].
+/// The flash element ([`crate::d1_roi::sequence::light::FlashElement`] order: kinetic, solar,
+/// arc, void) of the damage type a source weapon's talents give it ([`effect_damage`]), if one.
+pub(super) fn flash_element(source: &Source, weapon: &Value) -> Result<Option<u32>> {
+    let nodes = weapon["talents"]["nodes"]
+        .as_array()
+        .context("Source talent nodes")?;
+    Ok(match effect_damage(&source_damage(source, nodes)?) {
+        Some("kinetic") => Some(0),
+        Some("solar") => Some(1),
+        Some("arc") => Some(2),
+        Some("void") => Some(3),
+        _ => None,
+    })
+}
+
+pub(super) fn sword_special(
+    source: &Source,
+    weapon: &Value,
+) -> Result<Option<&'static SwordSpecial>> {
+    let nodes = weapon["talents"]["nodes"]
+        .as_array()
+        .context("Source talent nodes")?;
+    for node in nodes {
+        for step in node["steps"].as_array().context("Source talent steps")? {
+            let perks = step["variants"]
+                .as_array()
+                .context("Source talent variants")?
+                .iter()
+                .flat_map(|variant| variant["perks"].as_array().into_iter().flatten());
+            for perk in perks {
+                let Some(tag) = perk["action"]
+                    .as_u64()
+                    .and_then(|tag| u32::try_from(tag).ok())
+                else {
+                    continue;
+                };
+                if let Some(special) = special_action(source, tag)? {
+                    return Ok(Some(special));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The sword special a source action controller grants with an own-weapon kind 35 key, if any.
+fn special_action(source: &Source, tag: u32) -> Result<Option<&'static SwordSpecial>> {
+    if source.reference(tag)? != 0x8080_2711 {
+        return Ok(None);
+    }
+    let data = source.read(tag)?;
+    for at in data.array(0x38, 8, None)? {
+        let at = data.pointer(at)?;
+        if (data.u32(at - 4)?, data.u8(at)?) != (0x8080_321D, 35)
+            || data.bytes::<3>(at + 1)? != [1, 1, 0]
+        {
+            continue;
+        }
+        let key = data.u32(at + 4)?;
+        if let Some(special) = SWORD_SPECIAL_FRAMES.iter().find(|s| s.key == key) {
+            return Ok(Some(special));
+        }
+    }
+    Ok(None)
 }
 
 /// `folder` receives imported attachment groups, such as victim explosion graphs. Programs
@@ -1896,6 +2062,7 @@ fn lower_step(context: &mut StepContext<'_>, step: &Value, name: &str) -> Result
     let mut stock = Vec::new();
     let mut stock_plugs = Vec::new();
     let mut property_reports = Vec::new();
+    let mut sword_special = None;
     for perk in perks {
         let Some(tag) = perk["action"].as_u64() else {
             // On PS4 a perk without an action may still have a stock stand-in, which carries it.
@@ -1922,6 +2089,15 @@ fn lower_step(context: &mut StepContext<'_>, step: &Value, name: &str) -> Result
         };
         let tag = u32::try_from(tag)?;
         tags.push(tag);
+        // A PS4 sword's special heavy attack is the native sword's heavy, whose rows the source
+        // fills (`weapon::sword`), so the talent's plug shows the special and runs no program.
+        if host == Host::Weapon
+            && context.source.platform() == 7
+            && let Some(special) = special_action(context.source, tag)?
+        {
+            sword_special = Some(special.name);
+            continue;
+        }
         let identity = u32::try_from(perk["hash"].as_u64().context("Source perk identity")?)?;
         // A stock equivalent replaces the source action, which is not lowered.
         if let Some((plug, indices)) = context.equivalents.get(&identity) {
@@ -1978,7 +2154,7 @@ fn lower_step(context: &mut StepContext<'_>, step: &Value, name: &str) -> Result
         }
     }
     ensure!(
-        !programs.is_empty() || !stats.is_empty() || !stock.is_empty(),
+        !programs.is_empty() || !stats.is_empty() || !stock.is_empty() || sword_special.is_some(),
         "Talent step has no executable action, property or stat contribution"
     );
     let audio_cues = audio::program_cues(&raw)?;
@@ -1993,6 +2169,7 @@ fn lower_step(context: &mut StepContext<'_>, step: &Value, name: &str) -> Result
         stock_plugs,
         grants: granted,
         audio_cues,
+        sword_special,
     })
 }
 
@@ -2153,6 +2330,15 @@ pub(super) fn translate(
     } else {
         None
     };
+    // On PS4 a sword's special heavy attack is its intrinsic, as a Shadowkeep exotic sword's is
+    // (Black Talon's Crow's Wings). The plug names it and the native sword's heavy carries it.
+    if assembly.source.platform() == 7
+        && host == Host::Weapon
+        && intrinsic.is_some()
+        && let Some(choice) = choices.iter().find(|c| c.lowered.sword_special.is_some())
+    {
+        signature = Some(choice.column);
+    }
     // On PS4 a legendary weapon's fixed manufacturer talent, such as Häkke Sidearm's muzzle
     // velocity, works as its frame: it takes the intrinsic socket as a Legacy manufacturer Frame
     // instead of a perk column. Most sidearms keep it hidden (column -1), Conviction II shows it
@@ -3137,7 +3323,11 @@ fn lower_talents(
             let mut lowered = match lowered {
                 Ok(lowered) => lowered,
                 Err(error) => {
-                    unsupported.push(json!({"node":node["index"],"step":step["index"],"name":name,"reason":format!("{error:#}")}));
+                    unsupported.push(
+                        json!({"node":node["index"],"step":step["index"],"name":name,
+                        "column":column,"row":row,"appearance_choices":step["appearance_choices"],
+                        "reason":format!("{error:#}")}),
+                    );
                     continue;
                 }
             };
@@ -3147,6 +3337,9 @@ fn lower_talents(
                 "ability_grants":lowered.grants,
                 "source_audio_cues":lowered.audio_cues,
                 "omitted_feedback_records":lowered.auxiliary});
+            if let Some(special) = lowered.sword_special {
+                report["sword_special"] = json!(special);
+            }
             let container = u32::try_from(step["icon"].as_u64().unwrap_or(0))?;
             let icon = assembly
                 .talent_icon(container)

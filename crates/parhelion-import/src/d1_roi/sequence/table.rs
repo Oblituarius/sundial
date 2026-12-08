@@ -18,6 +18,18 @@
 //! empty-named kind-0 locator for the event to name, so the owner writer adds the same one.
 //! Tables keep their bytes. Every ported table differs only in its array markers, group and row
 //! classes and leaf tags.
+//!
+//! The native start handler (`826B90`, registered for kind 30 by `824FF0`) picks the table row
+//! by the surface a probe finds. Unless flag byte 3 is set, it casts a ray from the event frame's
+//! position plus `lower` times a direction to `upper` further on (flag bytes 1 and 2 choose the
+//! collision mask), takes the hit's surface for the row and, with flag byte 0, moves the spawn to
+//! the hit point. A miss leaves no surface. A named locator gives that locator's frame and its
+//! `+X` axis (`AE54ED0`) as the direction. Without a locator (`-1`) the handler takes the owner
+//! transform and world down, `(0, 0, -1)`. On PS4 a source event without a locator keeps `-1`:
+//! the appended origin locator resolves to a frame whose `+X` lies flat or points up, so every
+//! probe missed and each table fell back to its first row. Young Wolf's Howl's root table then
+//! always played its first surface's cone, and its fire table (`80A891B6`), whose first row is
+//! empty, never spawned a fire (2026-12-04). No stock table event leaves its locator unset.
 use super::*;
 use crate::d1_roi::{Source, dependency};
 
@@ -35,8 +47,8 @@ pub struct Table {
     group: u32,
     bounds: [u8; 8],
     /// Source locator ordinal. A source event without one names the origin locator the owner
-    /// writer appends after the source locators.
-    locator: u8,
+    /// writer appends after the source locators, or none on PS4.
+    locator: Option<u8>,
     origin: bool,
     flags: [u8; 2],
     /// The native table with every leaf slot unset.
@@ -145,13 +157,14 @@ impl Table {
             )?
             .len();
         let (locator, origin) = match owner.u32(body + 0x40)? {
-            u32::MAX => (declared, true),
+            u32::MAX if ps4 => (None, false),
+            u32::MAX => (Some(declared), true),
             locator => {
                 ensure!(
                     (locator as usize) < declared,
                     "Source table event locator is undeclared"
                 );
-                (locator as usize, false)
+                (Some(locator as usize), false)
             }
         };
         let table = owner.u32(body + 0x30)?;
@@ -206,7 +219,10 @@ impl Table {
                 owner.u32(at + 0x20)?
             },
             bounds,
-            locator: u8::try_from(locator).context("Source table event locator ordinal")?,
+            locator: locator
+                .map(u8::try_from)
+                .transpose()
+                .context("Source table event locator ordinal")?,
             origin,
             flags: [flags[0], flags[1]],
             payload,
@@ -221,14 +237,15 @@ impl Table {
         format!("presentation-table-{:08X}{silent}", self.table)
     }
 
-    /// The native locator ordinal this event names, the appended origin when it has none.
-    pub fn locator(&self) -> u8 {
+    /// The native locator ordinal this event names, the appended origin when it has none, or
+    /// none on PS4.
+    pub fn locator(&self) -> Option<u8> {
         self.locator
     }
 
     /// The locator ordinal the owner writer must append as the origin, if this event needs it.
     pub fn origin(&self) -> Option<u8> {
-        self.origin.then_some(self.locator)
+        self.locator.filter(|_| self.origin)
     }
 
     fn leaves(&self, class: u32) -> impl Iterator<Item = u32> + '_ {
@@ -319,9 +336,15 @@ impl Table {
                 && instance + 0x40 <= event,
             "Native table event pair or kind differs"
         );
-        let locator = *locators
-            .get(&self.locator)
-            .context("Table locator has no native mapping")?;
+        // No locator stays `-1`: the owner transform, probed straight down.
+        let locator = match self.locator {
+            Some(source) => u32::from(
+                *locators
+                    .get(&source)
+                    .context("Table locator has no native mapping")?,
+            ),
+            None => u32::MAX,
+        };
         let mut output = target.clone();
         // The common writer gave the event its timing, parent and selector. Every stock runtime
         // tail is zero.
@@ -331,11 +354,7 @@ impl Table {
         put(&mut output.0, event + 0x50, &u32::MAX.to_le_bytes())?;
         put(&mut output.0, event + 0x54, &[0; 0x1C])?;
         put(&mut output.0, event + 0x70, &self.bounds)?;
-        put(
-            &mut output.0,
-            event + 0x78,
-            &u32::from(locator).to_le_bytes(),
-        )?;
+        put(&mut output.0, event + 0x78, &locator.to_le_bytes())?;
         put(
             &mut output.0,
             event + 0x7C,

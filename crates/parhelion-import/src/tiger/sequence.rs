@@ -246,6 +246,9 @@ fn event_layout(class: u32) -> Result<(u32, usize, usize, u32)> {
         0x80804ab4 => (0x80804ab3, 0x80, 0x40, 30),
         0x80804ac4 => (0x80804ac3, 0x1a0, 0x60, 27),
         0x80804ab9 => (0x80804ab8, 0x520, 0x50, 29),
+        0x808093c2 => (0x808093c1, 0x118, 0x50, 23),
+        0x80806b98 => (0x80806b97, 0x140, 0x50, 5),
+        0x80806e51 => (0x80806e50, 0x118, 0x50, 34),
         _ => anyhow::bail!("Unsupported native authored event {class:08X}"),
     })
 }

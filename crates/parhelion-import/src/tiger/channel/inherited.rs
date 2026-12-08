@@ -238,6 +238,50 @@ fn grow(p: &mut Payload, rows: &[usize], name: u32, class: u32, counts: [usize; 
     put(&mut p.0, row + 20, &u32::try_from(counts[1])?.to_le_bytes())
 }
 
+/// Allocation records of an inherited value cache (`3A55A801`, instance `+90`) and its mask
+/// (`083C8E12`, instance `+A0`), which a bank that inherits nothing lacks. Stock bank allocation
+/// `80BB837B` lists them after the local cache `BAFA25AF` and before `6D1C25F8`.
+const INHERITED_RECORDS: [(u32, u32); 2] = [(0x3a55a801, 0x8080979c), (0x083c8e12, 0x8080000b)];
+
+fn add_inherited_records(allocation: &mut Payload) -> Result<()> {
+    let rows = allocation.array(0x20, 40, Some(0x80808852))?;
+    let names = rows
+        .iter()
+        .map(|&at| allocation.u32(at))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        INHERITED_RECORDS
+            .iter()
+            .all(|(name, _)| !names.contains(name)),
+        "Inherited channel allocation already holds a record"
+    );
+    let at = names
+        .iter()
+        .position(|&name| name == 0x6d1c25f8)
+        .unwrap_or(names.len());
+    let mut data = Vec::new();
+    for (index, &row) in rows.iter().enumerate() {
+        if index == at {
+            for (name, class) in INHERITED_RECORDS {
+                let mut record = [0u8; 40];
+                put(&mut record, 0, &name.to_le_bytes())?;
+                put(&mut record, 16, &class.to_le_bytes())?;
+                data.extend(record);
+            }
+        }
+        data.extend(&allocation.0[row..row + 40]);
+    }
+    if at == rows.len() {
+        for (name, class) in INHERITED_RECORDS {
+            let mut record = [0u8; 40];
+            put(&mut record, 0, &name.to_le_bytes())?;
+            put(&mut record, 16, &class.to_le_bytes())?;
+            data.extend(record);
+        }
+    }
+    append(&mut allocation.0, 0x20, 0x80808852, &data, 40)
+}
+
 pub(crate) fn extend(
     original: &Payload,
     allocation: &Payload,
@@ -290,6 +334,14 @@ pub(crate) fn extend(
     names.sort_unstable();
     let mut p = original.clone();
     let mut allocation = allocation.clone();
+    // A bank that inherited nothing gains the inherited cache and mask storage first.
+    if old_names == 0 {
+        ensure!(
+            original.u64(instance + 0x90)? == 0 && original.u64(instance + 0xa0)? == 0,
+            "Inherited channel storage exists without inherited names"
+        );
+        add_inherited_records(&mut allocation)?;
+    }
     declarations(original, &mut p, definition, &rows, &order, &names)?;
     storage(
         original,
@@ -298,6 +350,18 @@ pub(crate) fn extend(
         [rows.len(), order.len()],
         [old_names, names.len()],
     )?;
+    if old_names == 0 {
+        let words = names.len().div_ceil(32);
+        write_mask(&mut p, instance + 0xa0, vec![0; words])?;
+        let records = allocation.array(0x20, 40, Some(0x80808852))?;
+        grow(
+            &mut allocation,
+            &records,
+            0x083c8e12,
+            0x8080000b,
+            [0, words],
+        )?;
+    }
     let bytes = names
         .iter()
         .flat_map(|&(a, b, c)| [a, b, c])

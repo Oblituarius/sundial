@@ -486,24 +486,43 @@ pub(crate) fn append_localized_data(
         return Err(invalid("Localization custom part template is not 32 bytes"));
     }
     let custom_shift = read_u16(custom_part_template, 0x18)?;
+    // Each value's parts: its text runs and the input placeholders between them
+    // ([`localized_segments`]).
     let encoded_custom = custom_values
         .iter()
         .map(|(_, value)| {
-            // A donor's character shift can exclude paragraph breaks or part of Unicode.
-            // Native parts carry their own shift, so use plain UTF-8 for those new values.
-            let (encoded, shift) = match encode_localized_value(value, custom_shift) {
-                Ok(encoded) => (encoded, custom_shift),
-                Err(_) => (encode_localized_value(value, 0)?, 0),
-            };
-            let encoded_length = u16::try_from(encoded.len())
-                .map_err(|_| invalid("Localized byte length does not fit 16 bits"))?;
-            let character_count = u16::try_from(value.chars().count())
-                .map_err(|_| invalid("Localized character count does not fit 16 bits"))?;
-            Ok((encoded, encoded_length, character_count, shift))
+            localized_segments(value)
+                .into_iter()
+                .map(|segment| match segment {
+                    LocalizedSegment::Input(hash) => Ok(CustomPart::Input(hash)),
+                    LocalizedSegment::Text(text) => {
+                        // A donor's character shift can exclude paragraph breaks or part of
+                        // Unicode. Native parts carry their own shift, so use plain UTF-8 for
+                        // those new values.
+                        let (encoded, shift) = match encode_localized_value(text, custom_shift) {
+                            Ok(encoded) => (encoded, custom_shift),
+                            Err(_) => (encode_localized_value(text, 0)?, 0),
+                        };
+                        let encoded_length = u16::try_from(encoded.len())
+                            .map_err(|_| invalid("Localized byte length does not fit 16 bits"))?;
+                        let character_count =
+                            u16::try_from(text.chars().count()).map_err(|_| {
+                                invalid("Localized character count does not fit 16 bits")
+                            })?;
+                        Ok(CustomPart::Text {
+                            encoded,
+                            encoded_length,
+                            character_count,
+                            shift,
+                        })
+                    }
+                })
+                .collect::<AuthoringResult<Vec<_>>>()
         })
         .collect::<AuthoringResult<Vec<_>>>()?;
     let custom_count = encoded_custom.len();
-    let merged_parts = part_count + custom_count;
+    let custom_part_count = encoded_custom.iter().map(Vec::len).sum::<usize>();
+    let merged_parts = part_count + custom_part_count;
     let merged_values = combo_count + custom_count;
 
     let donor_values = (0..combo_count)
@@ -526,7 +545,10 @@ pub(crate) fn append_localized_data(
             .ok_or_else(|| invalid("Localization donor part rows are truncated"))?,
     );
     let custom_parts = data.len();
-    data.resize(custom_parts + custom_count * LOCALIZATION_PART_ROW_SIZE, 0);
+    data.resize(
+        custom_parts + custom_part_count * LOCALIZATION_PART_ROW_SIZE,
+        0,
+    );
 
     let new_aux_header = append_localization_array_header(
         &mut data,
@@ -551,10 +573,13 @@ pub(crate) fn append_localized_data(
             .get(bytes..bytes + byte_count)
             .ok_or_else(|| invalid("Localization donor byte payload is truncated"))?,
     );
-    let mut custom_starts = Vec::with_capacity(custom_count);
-    for (encoded, _, _, _) in &encoded_custom {
+    // Each part's character start; a placeholder names the position its value's text has reached.
+    let mut custom_starts = Vec::with_capacity(custom_part_count);
+    for part in encoded_custom.iter().flatten() {
         custom_starts.push(data.len());
-        data.extend_from_slice(encoded);
+        if let CustomPart::Text { encoded, .. } = part {
+            data.extend_from_slice(encoded);
+        }
     }
     data.push(0);
     let new_byte_count = data.len() - new_bytes;
@@ -651,30 +676,43 @@ pub(crate) fn append_localized_data(
         )?;
     }
 
-    for index in 0..custom_count {
-        write_bytes(
-            &mut data,
-            custom_parts + index * LOCALIZATION_PART_ROW_SIZE,
-            custom_part_template,
-        )?;
-    }
-    for (index, ((_, encoded_length, character_count, shift), start)) in
-        encoded_custom.iter().zip(custom_starts).enumerate()
+    for (index, (custom, start)) in encoded_custom
+        .iter()
+        .flatten()
+        .zip(custom_starts)
+        .enumerate()
     {
         let part = custom_parts + index * LOCALIZATION_PART_ROW_SIZE;
+        write_bytes(&mut data, part, custom_part_template)?;
         write_relative_pointer(&mut data, part + 8, start)?;
-        write_u16(&mut data, part + 0x14, *encoded_length)?;
-        write_u16(&mut data, part + 0x16, *character_count)?;
-        write_u16(&mut data, part + 0x18, *shift)?;
+        match custom {
+            CustomPart::Text {
+                encoded_length,
+                character_count,
+                shift,
+                ..
+            } => {
+                write_u16(&mut data, part + 0x14, *encoded_length)?;
+                write_u16(&mut data, part + 0x16, *character_count)?;
+                write_u16(&mut data, part + 0x18, *shift)?;
+            }
+            CustomPart::Input(hash) => write_input_part(&mut data, part, *hash)?,
+        }
     }
-    for index in 0..custom_count {
+    let mut first = 0;
+    for (index, parts) in encoded_custom.iter().enumerate() {
         let combo = custom_combos + index * LOCALIZATION_COMBO_ROW_SIZE;
         write_relative_pointer(
             &mut data,
             combo,
-            custom_parts + index * LOCALIZATION_PART_ROW_SIZE,
+            custom_parts + first * LOCALIZATION_PART_ROW_SIZE,
         )?;
-        write_i64(&mut data, combo + 8, 1)?;
+        write_i64(
+            &mut data,
+            combo + 8,
+            i64::try_from(parts.len()).map_err(|_| invalid("Localized part count overflowed"))?,
+        )?;
+        first += parts.len();
     }
     if (0..combo_count).any(|index| {
         decode_localized_value_at(&data, index).ok() != donor_values.get(index).cloned()
@@ -693,6 +731,79 @@ pub(crate) fn append_localized_data(
         ));
     }
     Ok(data)
+}
+
+/// One new part of an authored value.
+enum CustomPart {
+    Text {
+        encoded: Vec<u8>,
+        encoded_length: u16,
+        character_count: u16,
+        shift: u16,
+    },
+    /// An input placeholder ([`LocalizedSegment::Input`]).
+    Input(u32),
+}
+
+/// A run of an authored value: text, or an input placeholder the game fills with the player's
+/// binding of an input action, as stock text names its buttons (Worldline Zero's Tesseract names
+/// the heavy sword attack so).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LocalizedSegment<'a> {
+    Text(&'a str),
+    Input(u32),
+}
+
+/// The token an authored value writes for an input placeholder: `{input:` + the action's
+/// eight-digit hex hash + `}`. Decoding writes the same token back.
+pub(crate) const INPUT_TOKEN: &str = "{input:";
+
+/// A stock placeholder part: no characters, the input action hash at `+10` and kind `F2` at
+/// `+1B` (text parts have the empty name hash and kind `F4`).
+const INPUT_PART_KIND: u8 = 0xF2;
+
+/// `value` split into text runs and input placeholders (`{input:XXXXXXXX}`). Text that only
+/// resembles a token stays text. A value without placeholders is one run, even when empty.
+pub(crate) fn localized_segments(value: &str) -> Vec<LocalizedSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut rest = value;
+    let mut text_start = 0;
+    let mut position = 0;
+    while let Some(found) = rest.find(INPUT_TOKEN) {
+        let at = position + found;
+        let digits = &value[at + INPUT_TOKEN.len()..];
+        let hash = digits
+            .get(..8)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|_| digits.as_bytes().get(8) == Some(&b'}'))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok());
+        let Some(hash) = hash else {
+            position = at + INPUT_TOKEN.len();
+            rest = &value[position..];
+            continue;
+        };
+        if at > text_start {
+            segments.push(LocalizedSegment::Text(&value[text_start..at]));
+        }
+        segments.push(LocalizedSegment::Input(hash));
+        position = at + INPUT_TOKEN.len() + 9;
+        text_start = position;
+        rest = &value[position..];
+    }
+    if text_start < value.len() || segments.is_empty() {
+        segments.push(LocalizedSegment::Text(&value[text_start..]));
+    }
+    segments
+}
+
+/// Turns the template-filled part at `part` into an input placeholder for `hash`.
+fn write_input_part(data: &mut [u8], part: usize, hash: u32) -> AuthoringResult<()> {
+    write_bytes(data, part, &[0; 8])?;
+    write_u32(data, part + 0x10, hash)?;
+    write_bytes(data, part + 0x14, &[0; 8])?;
+    data[part + 0x1B] = INPUT_PART_KIND;
+    write_bytes(data, part + 0x1C, &[0; 4])?;
+    Ok(())
 }
 
 pub(super) fn append_localization_array_header(
@@ -758,6 +869,13 @@ pub(super) fn decode_localized_value_at(data: &[u8], index: usize) -> AuthoringR
         let start = relative_target(data, part + 8)?;
         let length = usize::from(read_u16(data, part + 0x14)?);
         let shift = read_u16(data, part + 0x18)?;
+        if length == 0 && data.get(part + 0x1B) == Some(&INPUT_PART_KIND) {
+            value.push_str(&format!(
+                "{INPUT_TOKEN}{:08X}}}",
+                read_u32(data, part + 0x10)?
+            ));
+            continue;
+        }
         let byte_end = bytes
             .checked_add(byte_count)
             .ok_or_else(|| invalid("Localized packed byte range overflowed"))?;
@@ -804,4 +922,33 @@ pub(super) fn decode_localized_value_at(data: &[u8], index: usize) -> AuthoringR
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod input_tokens {
+    use super::{LocalizedSegment, localized_segments};
+
+    #[test]
+    fn splits_text_and_input_placeholders() {
+        assert_eq!(
+            localized_segments("{input:94134A4D} Press: Unleash it."),
+            vec![
+                LocalizedSegment::Input(0x9413_4A4D),
+                LocalizedSegment::Text(" Press: Unleash it."),
+            ]
+        );
+        assert_eq!(
+            localized_segments("Your {input:94134a4d} attack"),
+            vec![
+                LocalizedSegment::Text("Your "),
+                LocalizedSegment::Input(0x9413_4A4D),
+                LocalizedSegment::Text(" attack"),
+            ]
+        );
+        assert_eq!(
+            localized_segments("{input:XYZ} {input:1234}"),
+            vec![LocalizedSegment::Text("{input:XYZ} {input:1234}")]
+        );
+        assert_eq!(localized_segments(""), vec![LocalizedSegment::Text("")]);
+    }
 }

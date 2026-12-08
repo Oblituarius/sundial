@@ -152,6 +152,10 @@ fn content_key(character: &Value, allocated: &[TagHash]) -> anyhow::Result<Optio
         || character["actions"]
             .as_array()
             .is_none_or(|actions| !actions.is_empty())
+        || character
+            .get("stock_routes")
+            .and_then(Value::as_array)
+            .is_some_and(|routes| !routes.is_empty())
         || character["roles"]
             .as_array()
             .is_some_and(|roles| !roles.is_empty())
@@ -509,20 +513,20 @@ fn extend_tables(
         "Supplemental clips must follow body descriptors"
     );
     // Holding layers come only with an aliased stance profile. An alias without them is a
-    // weapon profile whose translated actions and stances need no supplemental clips.
+    // weapon profile whose translated actions and stances need no supplemental clips. A stance
+    // profile's action clips (a PS4 sword's full-energy heavy) hold no layers of their own.
     let holding = definitions[..body_count]
         .iter()
         .any(|clip| clip.get("holding_layers").is_some());
     if holding {
         ensure!(
-            parameter["alias"] == true
-                && builtin == 3
-                && character["actions"].as_array().is_some_and(Vec::is_empty),
+            parameter["alias"] == true && builtin == 3,
             "Holding aliases require a weapon stance profile"
         );
         let holds = definitions[..body_count]
             .iter()
             .zip(&new_descriptors)
+            .filter(|(clip, _)| clip.get("holding_layers").is_some())
             .map(|(clip, &descriptor)| {
                 let layers = clip["holding_layers"]
                     .as_array()
@@ -600,6 +604,35 @@ fn extend_tables(
         let mapping = remap(&action["clips"])?;
         ensure!(
             routes.insert(word(action, "name")?, mapping).is_none(),
+            "Character actions overlap"
+        );
+    }
+    // Stock clips the private profile plays in place of its parent's at a stock action (a D1
+    // sword's light attacks on a donor of another sword frame): stock descriptor to stock
+    // descriptor.
+    for action in character
+        .get("stock_routes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = word(action, "name")?;
+        let stock = animation::state::descriptors(&originals["states"].1, name)?;
+        let mut mapping = BTreeMap::new();
+        for (old, new) in action["clips"]
+            .as_object()
+            .context("Character stock route clips missing")?
+        {
+            let old: usize = old.parse()?;
+            ensure!(
+                stock.contains(&old),
+                "Character stock route replaces a clip its action does not play"
+            );
+            let new = usize::try_from(new.as_u64().context("Character stock clip missing")?)?;
+            mapping.insert(old, new);
+        }
+        ensure!(
+            routes.insert(name, mapping).is_none(),
             "Character actions overlap"
         );
     }

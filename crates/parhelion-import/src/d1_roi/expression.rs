@@ -14,6 +14,87 @@ pub(super) struct Globals {
     /// Pixel texture slots of the three light-sample results, which both transparent scopes
     /// bind from their extern fields 1 to 3.
     pub light_samples: [u32; 3],
+    /// The `decal` scope, when both builds fill it alike ([`decal_scope`]).
+    pub decal: Option<DecalScope>,
+}
+
+/// The `decal` scope, which render quads (`sequence::quad`) draw with. Both builds bind the
+/// same decal textures and rows from their decal extern (source `2F`, native `2C`) and the
+/// view's matrix, into source buffer 11 and native buffer 9.
+#[derive(Clone, Copy)]
+pub(super) struct DecalScope {
+    /// Source scope ordinal, the material dependency-mask bit.
+    pub index: u32,
+    pub source: u32,
+    pub native: u32,
+    /// Rows the source scope fills in each of its stages; the native scope fills them too.
+    pub rows: u32,
+}
+
+/// The `decal` scope's two stage programs, which bind its textures and fill its buffer. The
+/// source program becomes the native one with the native opcode and extern numbers: push
+/// extern texture `3F` and matrix `3E`, vector `3D`, bind texture `46`/`47`, pop row `42`/`43`
+/// and matrix `43`/`44`, decal extern `2F`/`2C`. Each native stage must start with its source
+/// stage's program, fill at least its rows and both builds use one buffer for both stages. The
+/// native vertex stage adds two rows from extern `2D` after the source's.
+fn decal_scope(source: &Payload, native: &Payload, index: usize) -> Result<Option<DecalScope>> {
+    let mut slots = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    let mut rows = 0;
+    for stage in 0..2 {
+        let (from, to) = (0x30 + stage * 0x90, 0x50 + stage * 0x98);
+        let code = &source.0[source.array_range(from + 8, 1, Some(0x80800009))?];
+        let native_code = &native.0[native.array_range(to + 8, 1, Some(0x80800009))?];
+        let mut translated = Vec::new();
+        let mut at = 0;
+        while let Some(&op) = code.get(at) {
+            let (to_op, operands) = match op {
+                0x3D | 0x3E | 0x3F => (op, 2),
+                0x42 => (0x43, 1),
+                0x43 => (0x44, 1),
+                0x46 => (0x47, 1),
+                _ => return Ok(None),
+            };
+            let Some(args) = code.get(at + 1..at + 1 + operands) else {
+                return Ok(None);
+            };
+            translated.push(to_op);
+            for (n, &arg) in args.iter().enumerate() {
+                translated.push(
+                    if n == 0 && op != 0x42 && op != 0x43 && op != 0x46 && arg == 0x2F {
+                        0x2C
+                    } else {
+                        arg
+                    },
+                );
+            }
+            at += 1 + operands;
+        }
+        let (count, native_count) = (
+            source.array(from + 0x38, 16, Some(0x80800090))?.len(),
+            native.array(to + 0x38, 16, Some(0x80800090))?.len(),
+        );
+        if !native_code.starts_with(&translated) || native_count < count {
+            return Ok(None);
+        }
+        rows = rows.max(u32::try_from(count)?);
+        slots.0.insert(source.u32(from + 0x60)?);
+        slots.1.insert(native.u32(to + 0x68)?);
+    }
+    let (Some(&from), Some(&to)) = (slots.0.first(), slots.1.first()) else {
+        return Ok(None);
+    };
+    if slots.0.len() != 1 || slots.1.len() != 1 || !(1..=13).contains(&to) {
+        return Ok(None);
+    }
+    Ok(Some(DecalScope {
+        index: u32::try_from(index)?,
+        source: from,
+        native: to,
+        rows,
+    }))
 }
 
 /// The `transparent_advanced` scope. Both builds fill its eight rows per draw (source
@@ -312,6 +393,18 @@ impl Globals {
             index: source_index as u32,
             slot,
         };
+        let decal = match (
+            source_scopes.iter().position(|name| name == "decal"),
+            native_scopes.iter().position(|name| name == "decal"),
+        ) {
+            (Some(source_index), Some(native_index)) if source_index < 32 => decal_scope(
+                &source.read(from.u32(source_rows[source_index] + 12)?)?,
+                &*native.tag(to.u32(scope_rows[native_index] + 12)?, Some(0x808071F3))?,
+                source_index,
+            )?
+            .filter(|scope| scope.native != depth.native && scope.native != slot),
+            _ => None,
+        };
         let scopes = source_scopes
             .into_iter()
             .enumerate()
@@ -330,6 +423,7 @@ impl Globals {
             depth,
             advanced,
             light_samples,
+            decal,
         })
     }
 
@@ -672,13 +766,32 @@ pub(super) fn operand_bytes(op: u8) -> Result<usize> {
 }
 
 pub(super) fn translate(code: &[u8], constants: Vec<u8>, inputs: &Inputs<'_>) -> Result<Program> {
-    translate_in(code, constants, inputs, false)
+    translate_in(code, constants, inputs, Mode::Equipment)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Equipment,
+    Particle,
+    Quad,
 }
 
 /// Particle publishers supply the emitter packet, compact draw values and model transform.
 /// Their bindings are distinct from equipment inputs even when both use the same VM.
 pub(super) fn particle(code: &[u8], constants: Vec<u8>, inputs: &Inputs<'_>) -> Result<Program> {
-    translate_in(code, constants, inputs, true)
+    translate_in(code, constants, inputs, Mode::Particle)
+}
+
+/// A render quad's material (`sequence::quad`) translates as a particle material's does, and
+/// also reads the quad's placement. Rise of Iron keeps it in the dynamic decal extern 48
+/// (Charm `TfxExternD1` `DynamicDecal`): every source quad vertex program adds vector 0 to the
+/// vertex position and turns it by the quaternion in vector 1. Shadowkeep moved both vectors to
+/// the decal set transform extern 45 (`TfxExternD2` `DecalSetTransform`): the stock decal scope
+/// (80B356DE) reads them with the same source words into its rows 4 and 5, which the stock quad
+/// vertex shader (80FDAC47) adds and turns by. The native dynamic decal extern 46 holds a fade
+/// scalar instead, which stock quads read as float 0 to cull a faded quad.
+pub(super) fn quad(code: &[u8], constants: Vec<u8>, inputs: &Inputs<'_>) -> Result<Program> {
+    translate_in(code, constants, inputs, Mode::Quad)
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -686,8 +799,9 @@ fn translate_in(
     code: &[u8],
     constants: Vec<u8>,
     inputs: &Inputs<'_>,
-    particle: bool,
+    mode: Mode,
 ) -> Result<Program> {
+    let particle = mode != Mode::Equipment;
     ensure!(
         constants.len().is_multiple_of(16) && constants.len() / 16 <= 256,
         "Invalid source expression constants"
@@ -790,6 +904,16 @@ fn translate_in(
                 at += 2;
             }
             0x3D => {
+                if mode == Mode::Quad
+                    && let [48, field] = args
+                {
+                    ensure!(
+                        *field < 2,
+                        "Source quad placement vector {field} has no native field"
+                    );
+                    result.code.extend([op, 45, *field]);
+                    continue;
+                }
                 if particle && let [24, vector @ 0..=7] = args {
                     // The source draw publisher copies its emitter packet to extern 24.
                     // The native publisher copies the same ordered bytes to extern 25.
@@ -864,6 +988,7 @@ fn translate_in(
                 result.constant(value)?;
             }
             0x3C => match args {
+                [48, field @ 0..=7] if mode == Mode::Quad => result.code.extend([op, 45, *field]),
                 [24, scalar @ 0..=31] if particle => {
                     result.code.extend([op, 25, *scalar]);
                 }

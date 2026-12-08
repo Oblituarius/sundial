@@ -87,6 +87,40 @@ pub(super) fn depth(code: &[u8], binding: &super::expression::Depth) -> Result<V
     .bytecode)
 }
 
+/// Readdress a render quad program's `decal` scope buffer (source 11) to the native slot (9),
+/// whose rows the native scope fills alike ([`super::expression::DecalScope`]).
+pub(super) fn decal_scope(code: &[u8], binding: &super::expression::DecalScope) -> Result<Vec<u8>> {
+    let words = tokens(code)?;
+    let mut used = false;
+    for instruction in dxbc::walk(&words)? {
+        for operand in instruction.operands {
+            if operand.kind != 8 {
+                continue;
+            }
+            ensure!(operand.indices.len() == 2, "Decal buffer dimensions differ");
+            let slot = operand.indices[0].context("Relative constant-buffer identity")?;
+            ensure!(
+                words[slot] != binding.native || binding.source == binding.native,
+                "Native decal buffer slot is already occupied"
+            );
+            if words[slot] == binding.source {
+                used = true;
+            }
+        }
+    }
+    if !used {
+        return Ok(code.to_vec());
+    }
+    Ok(dxbc::patch(
+        code,
+        &dxbc::Remap {
+            constant_buffers: vec![(binding.source, binding.native)],
+            ..Default::default()
+        },
+    )?
+    .bytecode)
+}
+
 /// Readdress the light-sample results to the native region. Rise of Iron requests three 32 by 32
 /// results and its particle programs read them at `(u, v)`. Shadowkeep's are 32 by 64, and each
 /// of its 5,267 particle reads of textures 12 to 14 is preceded by a `mad` to `(u, 0.5 v + 0.5)`,

@@ -51,6 +51,9 @@ pub struct Written {
     /// Each source scalar input name with its native definition offset, main inputs in source
     /// order followed by auxiliary inputs in source order.
     pub inputs: Vec<(u32, usize)>,
+    /// The native-only main input of `Bindings::scale`, with its definition offset, which the
+    /// containing graph connects.
+    pub native_inputs: Vec<(u32, usize)>,
 }
 
 fn pair(p: &mut Payload, owner: u32, i: usize, d: usize, ic: u32, dc: u32) -> Result<()> {
@@ -204,7 +207,20 @@ impl Owner {
         put(&mut output.0, i + 0xC0, &[0; 16])?;
         let ii = inputs.pointer(16)?;
         let id = inputs.pointer(24)?;
-        let defaults = if self.inputs.is_empty() && self.auxiliary.is_empty() {
+        // A native-only scale input follows the source's main inputs (see `Scale`).
+        if let Some(scale) = &bindings.scale {
+            ensure!(
+                scale.index as usize == self.inputs.len() && !self.inputs.contains(&scale.name),
+                "Native scale input does not follow the source's main inputs"
+            );
+        }
+        let main = self
+            .inputs
+            .iter()
+            .copied()
+            .chain(bindings.scale.as_ref().map(|scale| scale.name))
+            .collect::<Vec<_>>();
+        let defaults = if main.is_empty() && self.auxiliary.is_empty() {
             None
         } else {
             let row = *inputs
@@ -222,10 +238,11 @@ impl Owner {
         };
         let mut rows = Vec::new();
         let mut written_inputs = Vec::new();
+        let mut native_inputs = Vec::new();
         // Main inputs belong to the sequence instance. Auxiliary inputs name the embedded
         // input owner at instance +200 as their parent, as Shadowkeep sequences do.
         for (names, runtime_field, definition_field, parent) in [
-            (&self.inputs, i + 0xD0, d + 0x188, i),
+            (&main, i + 0xD0, d + 0x188, i),
             (&self.auxiliary, i + 0x220, d + 0x2B8, i + 0x200),
         ] {
             let count = names.len();
@@ -251,11 +268,12 @@ impl Owner {
                 &definition_row.repeat(count),
                 40,
             )?;
-            for ((runtime, definition), &name) in output
+            for (index, ((runtime, definition), &name)) in output
                 .array(runtime_field, 96, Some(0x80809788))?
                 .into_iter()
                 .zip(output.array(definition_field, 40, Some(0x80809789))?)
                 .zip(names)
+                .enumerate()
             {
                 pair(
                     &mut output,
@@ -267,16 +285,15 @@ impl Owner {
                 )?;
                 crate::tiger::sequence::relative(&mut output, runtime + 16, parent)?;
                 put(&mut output.0, definition + 32, &name.to_le_bytes())?;
-                written_inputs.push((name, definition));
+                if runtime_field == i + 0xD0 && index >= self.inputs.len() {
+                    native_inputs.push((name, definition));
+                } else {
+                    written_inputs.push((name, definition));
+                }
             }
         }
-        if !self.inputs.is_empty() {
-            rows.push(Row::named(
-                INPUT_ROW,
-                0x80809788,
-                self.inputs.len(),
-                Vec::new(),
-            ));
+        if !main.is_empty() {
+            rows.push(Row::named(INPUT_ROW, 0x80809788, main.len(), Vec::new()));
         }
         if !self.auxiliary.is_empty() {
             rows.push(Row::named(
@@ -317,7 +334,26 @@ impl Owner {
             .map(|patch| json!({"offset":patch.offset,"symbol":patch.symbol}))
             .collect::<Vec<_>>();
         let end = output.0.len();
-        instance::seal_span(&mut output, &mut patches, end)?;
+        // The game copies an owner's instance per play up to the definition its instance names
+        // (+8), not the header's (+18). Sealing appends a copy of the record stream with a new
+        // definition after the grown storage but keeps that reference on the template's, so a
+        // play copied only the template's instance span: every converted sequence's event
+        // runtime state and locator storage lay outside it (Raze-Lighter's heavy named 0xB40 for
+        // its definition at 0x8E40), and none of their decals drew while byte-identical stock
+        // events did (2026-11-29). Every stock sequence names its own definition there.
+        let sealed = instance::seal_span(&mut output, &mut patches, end)?;
+        if let Some(sealed) = sealed
+            && crate::d1_roi::platform::ps4()
+        {
+            let delta = repoint_sealed(&mut output, &sealed)?;
+            // The containing graph connects inputs by definition offset, and the game binds the
+            // instance row that definition names. Raze-Lighter's heavy connected the original
+            // definitions, whose rows now name copies outside the play span: its live input rows
+            // stayed unbound and its first gate read tag FFFFFFFF (crash 2026-11-29).
+            for (_, definition) in written_inputs.iter_mut().chain(native_inputs.iter_mut()) {
+                *definition = sealed_input(&output, *definition, delta)?;
+            }
+        }
         let patches = patches
             .into_iter()
             .map(|patch| {
@@ -336,6 +372,77 @@ impl Owner {
             patches,
             prepared,
             inputs: written_inputs,
+            native_inputs,
         })
     }
+}
+
+/// Point every instance-side reference of a sealed sequence at the sealed definition's records.
+///
+/// Instance and definition records reference each other as `{owner, class, u64 offset}`: the
+/// owner's instance and its definition, nested objects (a sequence's `808072C7` instance and
+/// `808072CB` definition), and each event's or control's runtime half and its record. Sealing
+/// copied the definition-side records `delta` bytes later, and the copies still name the
+/// instance-side records. Moving only the owner's reference broke compiled registrations, which
+/// resolve a nested object through the copied definition and demand that its instance names it
+/// back (`tiger::entity::compiled`). So each reference whose target lies in the copied span and
+/// names it back moves to the target's copy, when that copy names it back too: stock sequences
+/// keep every such reference inside their definition. A record of the original definition that
+/// matches moves as well, to a dead copy of its instance record, so references from outside
+/// the owner must name the sealed definition's records (`sealed_input`). Returns the copy delta.
+fn repoint_sealed(output: &mut Payload, sealed: &Value) -> Result<usize> {
+    let field = |name: &str| -> Result<usize> {
+        Ok(usize::try_from(
+            sealed[name]
+                .as_u64()
+                .with_context(|| format!("Sealed sequence {name}"))?,
+        )?)
+    };
+    let (instance, before, size, delta) = (
+        field("instance")?,
+        field("schema_before")?,
+        field("original_size")?,
+        field("copy_delta")?,
+    );
+    let owner = output.u32(instance)?;
+    let mut moved = Vec::new();
+    for at in (instance..size.saturating_sub(16)).step_by(4) {
+        if output.u32(at)? != owner || output.u32(at + 4)? >> 16 != 0x8080 {
+            continue;
+        }
+        let Ok(target) = usize::try_from(output.u64(at + 8)?) else {
+            continue;
+        };
+        if !(before..size.saturating_sub(16)).contains(&target)
+            || output.u64(target + 8)? != at as u64
+        {
+            continue;
+        }
+        let copy = target + delta;
+        if output.u32(copy)? == owner && output.u64(copy + 8)? == at as u64 {
+            moved.push((at, copy));
+        }
+    }
+    ensure!(
+        moved.first().map(|&(at, _)| at) == Some(instance) && moved[0].1 == output.pointer(24)?,
+        "Sealed sequence instance does not name its definition"
+    );
+    for (at, copy) in moved {
+        put(&mut output.0, at + 8, &u64::try_from(copy)?.to_le_bytes())?;
+    }
+    Ok(delta)
+}
+
+/// The sealed copy of an input definition, which names a live instance row that names it back.
+fn sealed_input(output: &Payload, definition: usize, delta: usize) -> Result<usize> {
+    let copy = definition + delta;
+    let row = usize::try_from(output.u64(copy + 8)?)?;
+    ensure!(
+        output.u32(copy + 4)? == 0x80809788
+            && row < output.pointer(24)?
+            && output.u32(row + 4)? == 0x80809789
+            && output.u64(row + 8)? == copy as u64,
+        "Sealed sequence input definition does not name a live row"
+    );
+    Ok(copy)
 }

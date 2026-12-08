@@ -2237,10 +2237,15 @@ fn save_import(
         }
         stats::refresh(&baseline, &recipe, &mut updated);
         updated.overrides.imported_graph = recipe.overrides.imported_graph.clone();
-        let generated_icon = match (
-            &baseline.overrides.imported_graph,
-            &baseline.overrides.icon_edit.imported_image,
-        ) {
+        // A saved conversion folder removed since (a cleared import cache) can't say whether the
+        // saved image is its generated icon; the new conversion's icon of the same source can.
+        let icon_graph = baseline
+            .overrides
+            .imported_graph
+            .as_ref()
+            .filter(|graph| graph.directory.join("asset-graph.json").is_file())
+            .or(recipe.overrides.imported_graph.as_ref());
+        let generated_icon = match (icon_graph, &baseline.overrides.icon_edit.imported_image) {
             (Some(graph), Some(image)) => parhelion_import::artwork::generated_image(
                 graph,
                 &serde_json::to_value(image).map_err(|error| error.to_string())?,

@@ -414,13 +414,28 @@ fn lookup(p: &Payload, at: usize) -> Result<Vec<(u32, u32, u32)>> {
 /// A channel bank's declaration roles: its declaration count, inherited and incoming ordinals,
 /// its public lookup ordinals and the inherited span at `+128`. [`channel`] renames a
 /// native bank only to a source bank of the same shape.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Shape {
     count: usize,
     inherited: Vec<u32>,
     incoming: Vec<u32>,
     public: Vec<u32>,
     span: [u8; 4],
+}
+
+impl Shape {
+    /// Whether a native bank of this shape can take a source bank of `source`'s: the same roles,
+    /// or public exports that include the source's, which [`channel`] trims to them.
+    pub(super) fn takes(&self, source: &Self) -> bool {
+        self.count == source.count
+            && self.inherited == source.inherited
+            && self.incoming == source.incoming
+            && self.span == source.span
+            && source
+                .public
+                .iter()
+                .all(|ordinal| self.public.contains(ordinal))
+    }
 }
 
 pub(super) fn shape(p: &Payload, old: bool) -> Result<Shape> {
@@ -448,6 +463,37 @@ pub(super) fn shape(p: &Payload, old: bool) -> Result<Shape> {
         public: ordinals(root + field(0xF8))?,
         span: p.bytes::<4>(root + field(0x128))?,
     })
+}
+
+/// A computed declaration's bound program at row `+08` in both builds: code `+08`, constants
+/// `+18`, input count `+28`, dimension `+30` and input ordinals `+38`. The native program is kept
+/// when its code, constants and dimensions are the source's, and reads the source's ordinals.
+fn procedure(source: &Payload, from: usize, target: &mut Payload, to: usize) -> Result<()> {
+    let bytes = |p: &Payload, row: usize| -> Result<(Vec<u8>, Vec<u8>, u64, u64)> {
+        let code = p.array_range(row + 8, 1, Some(0x80800009))?;
+        let constants = p.array_range(row + 24, 16, Some(0x80800090))?;
+        Ok((
+            p.0[code].to_vec(),
+            p.0[constants].to_vec(),
+            p.u64(row + 40)?,
+            p.u64(row + 48)?,
+        ))
+    };
+    ensure!(
+        bytes(source, from)? == bytes(target, to)?,
+        "Channel declaration procedure differs from the native one"
+    );
+    let inputs = source.array(from + 56, 4, Some(0x80800007))?;
+    let slots = target.array(to + 56, 4, Some(0x80800007))?;
+    ensure!(
+        inputs.len() == slots.len(),
+        "Channel declaration procedure inputs differ"
+    );
+    for (&input, &slot) in inputs.iter().zip(&slots) {
+        let ordinal = source.u32(input)?;
+        put(&mut target.0, slot, &ordinal.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 /// Rename a native channel bank's declarations to the source's, in source order, when every
@@ -496,18 +542,46 @@ pub(super) fn channel(target: &mut Payload, source: &Payload) -> Result<Value> {
         source_rows.len() == native_rows.len()
             && ordinals(&inherited) == ordinals(&native_inherited)
             && ordinals(&incoming) == ordinals(&native_incoming)
-            && ordinals(&public) == ordinals(&native_public)
+            && ordinals(&public)
+                .iter()
+                .all(|ordinal| ordinals(&native_public).contains(ordinal))
             && source.bytes::<4>(s + crate::d1_roi::platform::bank(0x128))?
                 == target.bytes::<4>(c + 0x128)?,
         "Native channel bank declarations have other roles"
     );
+    // A native bank exporting more declarations exports only the source's. The lookup keeps its
+    // first rows, which take the source rows below.
+    if native_public.len() > public.len() {
+        // The client walks a sealed bank's runtime span array by array, by these counts, and
+        // takes the first word after each array that is neither 0 nor FFFFFFFF for the next
+        // class hash. A dropped row left in place reads as class `811C9DC5` and crashes loading
+        // (`00A40343`, Young Wolf's Howl strike bank). Stock pads with zeros.
+        if crate::d1_roi::platform::ps4() {
+            for &row in &target.array(c + 0xF8, 12, None)?[public.len()..] {
+                put(&mut target.0, row, &[0; 12])?;
+            }
+        }
+        let count = u64::try_from(public.len())?;
+        let header = target.pointer(c + 0xF8 + 8)?;
+        put(&mut target.0, c + 0xF8, &count.to_le_bytes())?;
+        put(&mut target.0, header, &count.to_le_bytes())?;
+    }
     for (&from, &to) in source_rows.iter().zip(&native_rows) {
         let source_words = source.array(from + 80, 4, Some(0x8080000B))?;
         let native_words = target.array(to + 80, 4, Some(0x8080000B))?;
+        // A computed declaration keeps the native program when it is the source's, reading the
+        // source's input ordinals, as Rise of Iron sword strike bank `8165E1C8`'s public
+        // pass-through `3C 00 3E 00` and Shadowkeep's `80BFCC98` share.
+        let computed = source.u64(from + 8)? != 0;
         ensure!(
-            source.u64(from + 8)? == 0
-                && target.u64(to + 8)? == 0
-                && source.u64(from + 96)? == 0
+            computed == (target.u64(to + 8)? != 0),
+            "Channel declaration has a procedure, callback or other dependencies"
+        );
+        if computed {
+            procedure(source, from, target, to)?;
+        }
+        ensure!(
+            source.u64(from + 96)? == 0
                 && target.u64(to + 96)? == 0
                 && source.bytes::<2>(from + 104)? == [255, 254]
                 && target.bytes::<2>(to + 104)? == [255, 254]

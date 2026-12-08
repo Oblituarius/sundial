@@ -27,14 +27,19 @@
 //! and stays. The Explosive Rounds profile `80AA2DC2`
 //! of Rise of Iron hand cannon spawn `80A6A859` holds `1.0` and `0` at
 //! `+B0/+B4`, which carry to `+4C/+50`. Responses: push `808023B0` and `80802B30` keep
-//! identical bodies as `80804B57` and `80804B56`. Audio list `808021B3` rows (`28`) become
+//! identical bodies as `80804B57` and `80804B56`, except a push's hit reaction table, which
+//! becomes the engine default (see `reactions`). Audio list `808021B3` rows (`28`) become
 //! `80804B48` rows (`38`): bytes `+00..+20` are kept, native's optional third resource `+28` is
 //! absent and the control word moves from `+20` to `+30`. Control byte `42` becomes `52`, as in
 //! both examined stock pairs. Its native consumer is unqualified. Both builds look a response up
 //! by class, take the first and skip an absent one (`005E0220`, `00B8C890`), so a profile may
-//! hold any of them in any order, or none, as stock profiles do.
+//! hold any of them in any order, or none, as stock profiles do. Named response `808022F5` holds
+//! one name hash and is `80804B55` with the same word: sword profiles `80A7E60C` and `80A7F452`
+//! name `000C094B`, which 11 stock profiles name, and `F427CF45` is in 16 source and 32 stock
+//! profiles. Attacker responses (`impulse_attacker_responses`, Xbox `+108`, PS4 `+100`) are
+//! native root `+B8`, see [`crate::d1_roi::sequence::attacker`]; their graphs bind in the caller.
 use super::*;
-use crate::d1_roi::platform::impulse;
+use crate::d1_roi::{platform::impulse, sequence::attacker::Attacker};
 use crate::{
     d1_roi::{
         audio as graph_audio,
@@ -57,12 +62,18 @@ pub struct Translated {
     pub assets: Vec<Asset>,
     /// Source cues the audio response names, published by the caller's cue closure.
     pub cues: BTreeSet<u32>,
+    /// Attacker response graphs: the root asset's offset holding `FFFFFFFF` and the source graph.
+    pub graphs: Vec<(usize, u32)>,
     /// Source category mask words `+90` and `+A8`, reported beside the rebuilt native mask.
     pub unqualified: [u32; 2],
     /// Source categories Shadowkeep's label registry lacks, which the translation leaves out.
     pub absent: Vec<u32>,
     /// Source cues of audio rows that play nothing, which the translation leaves out.
     pub silent: Vec<u32>,
+    /// The source hit reaction table of the push response, replaced by the engine's default.
+    pub reactions: Option<u32>,
+    /// A sword profile's source amounts, converted to native sword units (see `sword_scale`).
+    pub sword: Option<[f32; 2]>,
 }
 
 fn word(p: &Payload, at: usize, value: u32) -> Result<bool> {
@@ -123,8 +134,7 @@ pub fn translate(
             && p.pointer(root + 0x38)? == root + impulse(0xF0)
             && p.u64(root + 0x60)? == 0
             && p.u64(root + 0x70)? == 0
-            && p.u64(root + impulse(0xE0))? == 0
-            && p.u64(root + impulse(0x108))? == 0,
+            && p.u64(root + impulse(0xE0))? == 0,
         "Source area profile has a field without a translation"
     );
     // The description's optional `80802DAA` record attributes a kill when the damage has no owner
@@ -169,11 +179,25 @@ pub fn translate(
         );
     }
     let feedback = p.u32(root + impulse(0x100))?;
+    let attacker = Attacker::read(source, &p, root + impulse(0x108))?;
     let Responses {
-        push,
+        mut push,
         fixed,
+        named,
         mut audio,
     } = read_responses(&p, root)?;
+    // A push response's `+20` names its hit reaction table (source `80802425`, native
+    // `80804B58`: rows by reaction kind), which has no translation. Native `7FF63B661A10`
+    // dereferences a named table unchecked and falls back to the engine's default table only
+    // for `FFFFFFFF`, as stock push `81A6AC10` holds, so a source table becomes that default.
+    let reactions = match push.as_mut() {
+        Some(push) if push[0x20..0x24] != [0xFF; 4] => {
+            let table = u32::from_le_bytes(push[0x20..0x24].try_into()?);
+            push[0x20..0x24].fill(0xFF);
+            Some(table)
+        }
+        _ => None,
+    };
     let AudioRows { cues, rows, silent } = audio_rows(source, &p, audio)?;
     // An audio response whose every row was silent plays nothing and leaves with its rows.
     if rows.is_empty() && !silent.is_empty() {
@@ -196,6 +220,7 @@ pub fn translate(
             p.u32(row)
         })
         .collect::<Result<Vec<_>>>()?;
+    let (lower, upper, sword) = sword_scale(lower, upper, &categories);
 
     let template = native.tag(TEMPLATE, Some(0x80809C36))?;
     let (n_runtime, n_root) = (template.pointer(16)?, template.pointer(24)?);
@@ -273,8 +298,10 @@ pub fn translate(
         0x18,
     )?;
     // Native lists the responses present as push, the fixed response and audio, in that order.
-    let present =
-        usize::from(push.is_some()) + usize::from(fixed.is_some()) + usize::from(audio.is_some());
+    let present = usize::from(push.is_some())
+        + usize::from(fixed.is_some())
+        + usize::from(audio.is_some())
+        + usize::from(named.is_some());
     append(
         &mut payload.0,
         n_root + 0x78,
@@ -316,6 +343,11 @@ pub fn translate(
         }
         objects.push(audio_at);
     }
+    if let Some(name) = named {
+        let at = native_sequence::object(&mut payload, 0x80804B55, 0x08)?;
+        put(&mut payload.0, at, &name.to_le_bytes())?;
+        objects.push(at);
+    }
     for (row, object) in list.into_iter().zip(objects) {
         native_sequence::relative(&mut payload, row, object)?;
     }
@@ -324,6 +356,7 @@ pub fn translate(
         put(&mut payload.0, at, &attribution)?;
         native_sequence::relative(&mut payload, n_root + 0x58, at)?;
     }
+    let graphs = attacker.write(&mut payload, n_root + 0xB8)?;
     let length = payload.0.len() as u64;
     put(&mut payload.0, 0, &length.to_le_bytes())?;
     source.unchanged()?;
@@ -339,10 +372,40 @@ pub fn translate(
     Ok(Translated {
         assets,
         cues,
+        graphs,
         unqualified: [p.u32(root + impulse(0x90))?, p.u32(root + impulse(0xA8))?],
         absent,
         silent,
+        reactions,
+        sword,
     })
+}
+
+/// The `sword` damage category, which both builds' label dictionaries hold.
+const SWORD: u32 = 0x924E_78C4;
+/// Shadowkeep amount per Rise of Iron amount of a sword profile (see [`sword_scale`]).
+const SWORD_AMOUNT: f32 = 0.012;
+
+/// A Rise of Iron sword profile's amounts in Shadowkeep's units.
+///
+/// The builds measure sword damage differently. Stock sword profiles hold small multiples
+/// (sword strikes `80EF2A7B` 1.2 and `80EF2A6A` 3.6), which a test on 2026-11-27 showed scale
+/// with the weapon's damage (Crown-Splitter light 68,135, its 1.2 heavy 90,864 and its 3.6 slam
+/// 265,723), and source sword profiles hold amounts near 100 (Supermassive Vortex `80A7E60C`
+/// 100, Phoenix Uppercut `80A7F452` 250, Howling Flames `8165E1D2` 300). Source 100 is native
+/// 1.2: the vortex tick is 1.2 in Falling Guillotine (`81A6AC10`, `81A6AC11`), and Howling
+/// Flames' 300 slam is 3.6 as in Crown-Splitter (`80EF2A6A`). Categories stay: every source
+/// sword set is one stock sword profiles hold (`profilelabels`: `81A69994` names `sword`,
+/// `disintegrate`, `heavy weapon` and `direct`, `81A6AC41` `sword`, `disintegrate` and `direct`).
+fn sword_scale(lower: f32, upper: f32, categories: &[u32]) -> (f32, f32, Option<[f32; 2]>) {
+    if !categories.contains(&SWORD) {
+        return (lower, upper, None);
+    }
+    (
+        lower * SWORD_AMOUNT,
+        upper * SWORD_AMOUNT,
+        Some([lower, upper]),
+    )
 }
 
 struct AudioRows {
@@ -391,10 +454,12 @@ fn audio_rows(source: &Source, p: &Payload, audio: Option<usize>) -> Result<Audi
                 && source.reference(cue)? == 0x8080080A,
             "Source area profile audio row differs"
         );
-        // The control word's third byte is `41` or `42`, as in `01 04 42 01`.
+        // The control word's third byte is `41` or `42`, as in `01 04 42 01`, or the sword
+        // strikes' `00 00 10 00`, which Shadowkeep's Adaptive strike profile `81A6B5F0` holds as
+        // it is.
         let mut control = p.bytes::<4>(row + 0x20)?;
         ensure!(
-            matches!(control[2], 0x41 | 0x42),
+            matches!(control[2], 0x41 | 0x42) || control == [0, 0, 0x10, 0],
             "Source area profile audio control differs"
         );
         if control[2] == 0x42 {
@@ -415,6 +480,7 @@ fn audio_rows(source: &Source, p: &Payload, audio: Option<usize>) -> Result<Audi
 struct Responses {
     push: Option<[u8; 0x28]>,
     fixed: Option<[u8; 0x0C]>,
+    named: Option<u32>,
     audio: Option<usize>,
 }
 
@@ -422,6 +488,7 @@ fn read_responses(p: &Payload, root: usize) -> Result<Responses> {
     // Each response appears at most once, and a profile may hold any of them or none.
     let mut push = None;
     let mut fixed = None;
+    let mut named = None;
     let mut audio = None;
     for row in p.array(root + 0x28, 8, Some(0x8080276E))? {
         let at = p.pointer(row)?;
@@ -429,11 +496,29 @@ fn read_responses(p: &Payload, root: usize) -> Result<Responses> {
             0x808023B0 => push.replace(p.bytes::<0x28>(at)?).is_some(),
             0x80802B30 => fixed.replace(p.bytes::<0x0C>(at)?).is_some(),
             0x808021B3 => audio.replace(at).is_some(),
+            0x808022F5 => named.replace(p.u32(at)?).is_some(),
             class => anyhow::bail!("Source area profile response {class:08X} is unqualified"),
         };
         ensure!(!repeated, "Source area profile repeats a response");
     }
-    Ok(Responses { push, fixed, audio })
+    Ok(Responses {
+        push,
+        fixed,
+        named,
+        audio,
+    })
+}
+
+/// The graphs an area profile's attacker responses name, which the caller translates with it.
+pub(crate) fn graphs(source: &Source, tag: u32) -> Result<Vec<u32>> {
+    let p = source.read(tag)?;
+    if p.0.len() == crate::d1_roi::platform::field(0x230, 0x220) {
+        return Ok(Vec::new());
+    }
+    let root = p.pointer(24)?;
+    Ok(Attacker::read(source, &p, root + impulse(0x108))?
+        .graphs()
+        .collect())
 }
 
 fn envelope_patches(out: &mut [u8], symbol: &str) -> Result<Vec<Patch>> {

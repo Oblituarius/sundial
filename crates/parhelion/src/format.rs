@@ -66,6 +66,11 @@ const MIN_PACKAGE_ID: u16 = 0x100;
 const MAX_PACKAGE_ID: u16 = 0xCFF;
 const MAX_ENTRY_COUNT: usize = 8192;
 pub(crate) const MAX_BLOCK_COUNT: usize = 16384;
+/// Block rows an authored package may hold. The encoded field allows `MAX_BLOCK_COUNT`, but the
+/// Sunrise client's package reader holds at most 8192 block rows per package (`kBlockCapacity`).
+/// A wider table is unreadable there, and its boot-time package sweep then never completes. The
+/// widest stock table holds 5015 rows.
+pub(crate) const RESIDENT_BLOCK_COUNT: usize = 8192;
 const MAX_PATCH_ID: u16 = 0xFF;
 const LOCALE_TOKENS: [u32; 2] = [0x2811_41FD, 0xFB43_8DF4];
 

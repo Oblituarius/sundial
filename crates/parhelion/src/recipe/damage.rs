@@ -48,8 +48,13 @@ fn source(overrides: &WeaponRecipeOverrides) -> Result<Option<Arc<Source>>, Stri
     {
         return Ok(value.clone());
     }
-    let bytes = std::fs::read(reference.directory.join("asset-graph.json"))
-        .map_err(|e| format!("Read imported damage talents: {e}"))?;
+    // A conversion folder removed since the save (a cleared import cache) leaves the damage the
+    // file was saved with, which `apply` wrote then. A reimport replaces the graph.
+    let bytes = match std::fs::read(reference.directory.join("asset-graph.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Read imported damage talents: {error}")),
+    };
     let graph: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("Read imported damage talents: {e}"))?;
     let result = if graph["source"] == "d1_roi" && graph["kind"] == "weapon" {

@@ -179,7 +179,8 @@ fn lift_with(
         whole,
     )
     .with_context(|| format!("Source vertex program {vertex:08X}"))?;
-    let pixel_hlsl = lift::hlsl(&pixel_header, &pixel_code, &[], &linkage, cubes)
+    // A particle (`whole`) pixel program also writes the native low-resolution layer coverage.
+    let pixel_hlsl = lift::hlsl_with(&pixel_header, &pixel_code, &[], &linkage, cubes, whole)
         .with_context(|| format!("Source pixel program {pixel:08X}"))?;
     let (vertex_code, _) = crate::tiger::shader::compile(&vertex_hlsl, true)
         .with_context(|| format!("Lifted vertex program {vertex:08X}"))?;

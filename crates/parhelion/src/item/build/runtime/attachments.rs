@@ -19,6 +19,18 @@ pub(super) fn load(
     )
 }
 
+/// A prepared effect group an imported graph section names by directory, fingerprint and root,
+/// such as a Rise of Iron sword action's entity.
+pub(super) fn load_reference(
+    directory: &Path,
+    fingerprint: &str,
+    symbol: &str,
+    directories: &mut BTreeSet<PathBuf>,
+    particles: &mut Option<ImportedParticles>,
+) -> AuthoringResult<()> {
+    load_group(directory, fingerprint, symbol, directories, particles)
+}
+
 fn load_group(
     directory: &Path,
     fingerprint: &str,

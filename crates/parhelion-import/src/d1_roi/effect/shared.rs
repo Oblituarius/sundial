@@ -31,7 +31,7 @@ pub const OMITTED: [(u32, u32); 8] = [
 /// smallest stock flow whose instance of it passes the writer's envelope checks, from a survey of
 /// every stock effect flow, in which each holding flow passes them. A base flow's own instance
 /// still comes first.
-const WITNESSES: [(u32, u32); 16] = [
+const WITNESSES: [(u32, u32); 19] = [
     (0x8080658E, 0x80F45DDD),
     (0x80803D8D, 0x80B3A75F),
     (0x80803FE9, 0x80B596A5),
@@ -48,6 +48,9 @@ const WITNESSES: [(u32, u32); 16] = [
     (0x808066A3, 0x80C10550),
     (0x80804AB0, 0x80FF0745),
     (0x80804AB9, 0x80BEA1C5),
+    (0x808093C2, 0x80F4208A),
+    (0x80806B98, 0x815B905C),
+    (0x80806E51, 0x80B80EE4),
 ];
 
 /// Every effect sequence in a source component list, by its position in that list.
@@ -76,9 +79,13 @@ fn owners(
 pub struct Shared {
     owners: BTreeMap<u32, Owner>,
     particles: BTreeMap<u32, String>,
+    /// Private quad materials, by source material.
+    materials: BTreeMap<u32, String>,
     pub nodes: Vec<Node>,
     /// Private particle system roots, all of class `80806E28`.
     pub systems: BTreeSet<String>,
+    /// Private quad material roots, all of class `808071E8`.
+    pub quad_materials: BTreeSet<String>,
     /// The complete converted cue closure and its `80809802` cue roots.
     pub(in crate::d1_roi) audio: Option<(audio::Prepared, BTreeSet<String>)>,
     hud_keys: Option<Keys>,
@@ -106,6 +113,9 @@ pub struct Resources {
     pub stock_graphs: BTreeMap<u32, u32>,
     pub profiles: BTreeMap<u32, String>,
     pub feedback: BTreeMap<u32, String>,
+    /// Profiles of `profiles` whose amounts are in native sword units, which the weapon's damage
+    /// scales (see [`crate::d1_roi::effect::WEAPON_DAMAGE`]).
+    pub weapon_scaled: BTreeSet<u32>,
 }
 
 impl Shared {
@@ -210,8 +220,54 @@ impl Shared {
                     .collect::<BTreeSet<_>>(),
             )
         });
-        let mut particles = BTreeMap::new();
         let mut nodes = Vec::new();
+        // PS4 quad events draw private materials (`sequence::quad`). A sequence whose quad names
+        // a material that does not convert keeps every quad's timing as a delay.
+        let mut materials = BTreeMap::new();
+        let mut material_evidence = Vec::new();
+        let mut material_refusals = BTreeMap::new();
+        let mut quadless = BTreeSet::new();
+        for (material, quad) in owners
+            .values()
+            .flat_map(|owner| owner.plan().quad_materials_with_quads())
+            .collect::<BTreeMap<_, _>>()
+        {
+            let namespace = format!("{symbol}-quad-{material:08X}");
+            match source
+                .quad_material(material, quad, native)
+                .and_then(|converted| converted.assets(source, native, &namespace))
+            {
+                Ok(prepared) => {
+                    material_evidence.push(json!({"material":material,"symbol":prepared.material,
+                        "resources":prepared.evidence["resources"]}));
+                    materials.insert(material, prepared.material);
+                    nodes.extend(prepared.nodes);
+                }
+                Err(error) if !crate::cancellation::is_cancelled(&error) => {
+                    material_refusals.insert(material, format!("{error:#}"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for (&tag, owner) in &owners {
+            if owner
+                .plan()
+                .quad_materials()
+                .iter()
+                .any(|material| material_refusals.contains_key(material))
+            {
+                quadless.insert(tag);
+            }
+        }
+        for &tag in &quadless {
+            let mut without = omitted.clone();
+            without.insert((0x80801AA2, 31));
+            if silent.contains(&tag) {
+                without.insert((0x80801F00, 2));
+            }
+            owners.insert(tag, Owner::read(source, &source.read(tag)?, &without)?);
+        }
+        let mut particles = BTreeMap::new();
         let mut identities = BTreeSet::new();
         let mut particle_evidence = Vec::new();
         let mut converted = BTreeMap::new();
@@ -271,6 +327,9 @@ impl Shared {
             if silent.contains(&tag) {
                 without.insert((0x80801F00, 2));
             }
+            if quadless.contains(&tag) {
+                without.insert((0x80801AA2, 31));
+            }
             owners.insert(tag, Owner::read(source, &source.read(tag)?, &without)?);
         }
         // Only systems a sequence still plays are kept.
@@ -286,8 +345,13 @@ impl Shared {
             }
         }
         let systems = particles.values().cloned().collect::<BTreeSet<_>>();
-        if !systems.is_empty() {
-            let roots = systems.iter().map(String::as_str).collect::<Vec<_>>();
+        let quad_materials = materials.values().cloned().collect::<BTreeSet<_>>();
+        if !systems.is_empty() || !quad_materials.is_empty() {
+            let roots = systems
+                .iter()
+                .chain(&quad_materials)
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             resources::validate(&nodes, &roots)?;
         }
         let hud_keys = if owners
@@ -310,8 +374,10 @@ impl Shared {
         Ok(Self {
             owners,
             particles,
+            materials,
             nodes,
             systems,
+            quad_materials,
             audio,
             hud_keys,
             witnesses,
@@ -324,6 +390,10 @@ impl Shared {
                 "particle_refusals":particle_refusals.iter().map(|(system, error)| json!({"system":system,"error":error}))
                     .collect::<Vec<_>>(),
                 "sequences_without_particles":dark,
+                "quad_materials":material_evidence,
+                "quad_material_refusals":material_refusals.iter().map(|(material, error)| json!({"material":material,"error":error}))
+                    .collect::<Vec<_>>(),
+                "sequences_without_quads":quadless,
                 "omitted_kinds":omitted.iter().map(|(class, kind)| json!({"class":class,"kind":kind}))
                     .collect::<Vec<_>>(),
                 "sequences_without_sound":silent}),
@@ -350,6 +420,11 @@ impl Shared {
     }
 
     /// Supply the private symbols of the resources [`Self::named_resources`] lists.
+    /// Profiles whose damage the weapon's damage scales.
+    pub fn weapon_scaled(&self) -> &BTreeSet<u32> {
+        &self.resources.weapon_scaled
+    }
+
     pub fn set_resources(&mut self, resources: Resources) {
         self.resources = resources;
     }
@@ -414,6 +489,12 @@ impl Shared {
                 .particles()
                 .into_iter()
                 .map(|system| (system, self.particles[&system].clone()))
+                .collect(),
+            materials: owner
+                .plan()
+                .quad_materials()
+                .into_iter()
+                .map(|material| (material, self.materials[&material].clone()))
                 .collect(),
             overrides: owner
                 .plan()

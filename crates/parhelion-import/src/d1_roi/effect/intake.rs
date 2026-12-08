@@ -85,6 +85,21 @@ impl Intake {
             .then_some(*owner)
     }
 
+    /// The owners of `family` that no row names.
+    pub(super) fn unconnected(&self, family: Family) -> Vec<u32> {
+        self.owners
+            .iter()
+            .filter(|owner| owner.3 == Some(family))
+            .filter(|(ordinal, ..)| {
+                self.graph.connections.iter().all(|row| {
+                    row.consumer.selector != *ordinal as u64
+                        && row.provider.selector != *ordinal as u64
+                })
+            })
+            .map(|owner| owner.1)
+            .collect()
+    }
+
     /// Leave `owner` out of the translated graph, as an owner without a family is.
     pub(super) fn detach(&mut self, owner: u32) {
         for item in &mut self.owners {

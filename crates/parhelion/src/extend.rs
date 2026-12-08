@@ -25,7 +25,7 @@ use crate::{
     error::{invalid, validation},
     format::{
         BLOCK_HEADER_SIZE, BLOCK_SIZE, ENTRY_HEADER_SIZE, MAX_BLOCK_COUNT, PackageLayout,
-        SHARED_TAG_COMPANION_CLASS, append_aligned, append_opaque_trailer,
+        RESIDENT_BLOCK_COUNT, SHARED_TAG_COMPANION_CLASS, append_aligned, append_opaque_trailer,
         build_standalone_package_skeleton,
     },
     package_profile::{
@@ -419,9 +419,9 @@ fn build_extended_overlay_from(
         .block_count
         .checked_add(added_block_count)
         .ok_or_else(|| invalid("Block count overflowed"))?;
-    if final_block_count > MAX_BLOCK_COUNT {
+    if final_block_count > RESIDENT_BLOCK_COUNT {
         return Err(AuthoringError::InvalidInput(format!(
-            "Package {package_id:04x} would exceed its {MAX_BLOCK_COUNT}-block limit"
+            "Package {package_id:04x} would exceed its {RESIDENT_BLOCK_COUNT}-block limit"
         )));
     }
 

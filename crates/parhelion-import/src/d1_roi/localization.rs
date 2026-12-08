@@ -155,3 +155,103 @@ pub(super) fn hashed_text(source: &Source, name: u32) -> Result<String> {
     ensure!(!value.trim().is_empty(), "Source HUD name is empty");
     Ok(value)
 }
+
+/// What a Rise of Iron button glyph asks of the player where the text appears.
+#[derive(Clone, Copy)]
+enum Glyph {
+    /// The right trigger: the heavy attack on a sword (Rise of Iron swings it with R2 and the
+    /// light attack with R1).
+    RightTrigger,
+}
+
+/// Rise of Iron's PS4 text draws its buttons with glyph characters of its own font: Rise of Iron's
+/// swords say "Use \u{E006} to ..." (R2). Shadowkeep shows such a glyph as the PS4 button
+/// whatever the player's input, while its own text names the input action with a placeholder part
+/// the game fills with the player's binding (Parhelion's `{input:XXXXXXXX}` token). Other glyphs,
+/// and a glyph without a Shadowkeep action where it appears, stay as they are.
+const GLYPHS: [(char, Glyph); 1] = [('\u{E006}', Glyph::RightTrigger)];
+
+/// Shadowkeep's input action for a sword's heavy attack, the first placeholder of Worldline
+/// Zero's Tesseract description (string `22A7E752`, `techdump skstrings --hash 22A7E752`).
+const HEAVY_SWORD_ATTACK: u32 = 0x9413_4A4D;
+
+/// Where text with button glyphs is shown: on a sword or another item.
+#[derive(Clone, Copy)]
+pub(super) struct InputContext {
+    pub sword: bool,
+}
+
+impl InputContext {
+    fn action(self, glyph: Glyph) -> Option<u32> {
+        match glyph {
+            Glyph::RightTrigger => self.sword.then_some(HEAVY_SWORD_ATTACK),
+        }
+    }
+}
+
+/// `text` with each Rise of Iron button glyph that has a Shadowkeep input action in `context`
+/// replaced by that action's placeholder ([`GLYPHS`]), and a description opening with
+/// "Use <input> to ..." in Shadowkeep's form for an input-led ability, "<input> Press: ..." with
+/// the action capitalized, as Worldline Zero's Tesseract reads.
+pub(super) fn native_input_text(text: &str, context: InputContext) -> String {
+    let mut native = String::with_capacity(text.len());
+    for character in text.chars() {
+        match GLYPHS
+            .iter()
+            .find(|(glyph, _)| *glyph == character)
+            .and_then(|&(_, glyph)| context.action(glyph))
+        {
+            Some(action) => native.push_str(&format!("{{input:{action:08X}}}")),
+            None => native.push(character),
+        }
+    }
+    let Some(rest) = native.strip_prefix("Use {input:") else {
+        return native;
+    };
+    let Some((hash, rest)) = rest.split_once('}') else {
+        return native;
+    };
+    let Some(action) = rest.strip_prefix(" to ") else {
+        return native;
+    };
+    let mut characters = action.chars();
+    let Some(first) = characters.next() else {
+        return native;
+    };
+    format!(
+        "{{input:{hash}}} Press: {}{}",
+        first.to_uppercase(),
+        characters.as_str()
+    )
+}
+
+/// [`native_input_text`] over every plug variant's description.
+pub(super) fn native_input_variants(variants: &mut [serde_json::Value], context: InputContext) {
+    for variant in variants {
+        if let Some(text) = variant["description"].as_str() {
+            variant["description"] = serde_json::Value::from(native_input_text(text, context));
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_glyphs {
+    use super::{InputContext, native_input_text};
+
+    #[test]
+    fn sword_glyphs_become_heavy_attack_placeholders() {
+        let sword = InputContext { sword: true };
+        assert_eq!(
+            native_input_text("Use \u{E006} to unleash a spiral of Void energy.", sword),
+            "{input:94134A4D} Press: Unleash a spiral of Void energy."
+        );
+        assert_eq!(
+            native_input_text("Increased damage for your \u{E006} attack.", sword),
+            "Increased damage for your {input:94134A4D} attack."
+        );
+        assert_eq!(
+            native_input_text("Use \u{E006} to fire.", InputContext { sword: false }),
+            "Use \u{E006} to fire."
+        );
+    }
+}

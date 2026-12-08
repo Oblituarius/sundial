@@ -219,9 +219,15 @@ fn add_missing_events(report: &mut Value) -> Result<()> {
             natives.len() == 1,
             "named template event has several sounds"
         );
-        added.push(json!({"hash":event["hash"],"sounds":sounds,"added":true,
+        let mut entry = json!({"hash":event["hash"],"sounds":sounds,"added":true,
             "template_event":template["hash"],"native_sounds":natives,
-            "native_group":template["native_group"],"mapping":"added_event"}));
+            "native_group":template["native_group"],"mapping":"added_event"});
+        // An added event whose hash the native group declares without media replaces that
+        // native event when the build inserts it (PS4).
+        if crate::d1_roi::platform::ps4() && event["native_without_media"] == true {
+            entry["replaces_native"] = json!(true);
+        }
+        added.push(entry);
     }
     if added.is_empty() {
         return Ok(());

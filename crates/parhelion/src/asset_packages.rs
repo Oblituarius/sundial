@@ -3,7 +3,7 @@ use crate::{
     AuthoringResult, NewTagReferenceOverride, NewTagSpec,
     appended_tags::MAX_PACKAGE_ENTRY_COUNT,
     error::{invalid, validation},
-    format::{BLOCK_SIZE, MAX_BLOCK_COUNT},
+    format::{BLOCK_SIZE, RESIDENT_BLOCK_COUNT},
     package_profile::window,
 };
 mod graph;
@@ -168,11 +168,11 @@ impl Budget {
             && self
                 .blocks
                 .checked_add(added.blocks)
-                .is_some_and(|n| n <= MAX_BLOCK_COUNT)
+                .is_some_and(|n| n <= RESIDENT_BLOCK_COUNT)
     }
 
     fn within_capacity(self) -> bool {
-        self.entries <= MAX_PACKAGE_ENTRY_COUNT && self.blocks <= MAX_BLOCK_COUNT
+        self.entries <= MAX_PACKAGE_ENTRY_COUNT && self.blocks <= RESIDENT_BLOCK_COUNT
     }
 }
 
@@ -458,13 +458,13 @@ mod tests {
 
     #[test]
     fn block_capacity_and_oversized_groups_are_checked_without_allocating_payloads() {
-        let full = Budget::for_lengths([BLOCK_SIZE * MAX_BLOCK_COUNT]).unwrap();
+        let full = Budget::for_lengths([BLOCK_SIZE * RESIDENT_BLOCK_COUNT]).unwrap();
         let one = Budget::for_lengths([1]).unwrap();
         assert!(!full.fits(one));
         let mut assets = AssetPackages::default();
         assert!(
             assets
-                .reserve_group([BLOCK_SIZE * MAX_BLOCK_COUNT + 1])
+                .reserve_group([BLOCK_SIZE * RESIDENT_BLOCK_COUNT + 1])
                 .is_err()
         );
         assert!(

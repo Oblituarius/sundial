@@ -81,10 +81,13 @@ impl Source {
             false,
         )?;
         let mut layout = ornament::layout(&mut reader, owner.donor, owner.kin, ornaments.len())?;
-        // A Rise of Iron weapon offers its ornaments only in the donor's own ornament socket, never
-        // in an appended one, so a donor without that socket keeps none.
+        // An Xbox One Rise of Iron weapon offers its ornaments only in the donor's own ornament
+        // socket, so a donor without that socket keeps none. A PS4 weapon on such a donor takes an
+        // appended lane of a kin weapon's ornament socket type, as the class-item intrinsic borrows
+        // another armor piece's socket: 12 of the 14 PS4 weapons with ornaments sat on donors with
+        // no ornament socket and kept none (user, 2026-11-23).
         ensure!(
-            !layout.appended,
+            !layout.appended || crate::d1_roi::platform::ps4(),
             "Native donor {:08X} has no ornament socket of its own",
             owner.donor
         );

@@ -615,6 +615,11 @@ fn resolve_plug(
     };
     let mut private_perks = Vec::with_capacity(variant.sandbox_perks.len());
     let mut effect_indices = Vec::new();
+    // A display-only replacement: see the tooltip rows below.
+    let display_only = variant.replace_effects
+        && !source.cosmetic
+        && variant.sandbox_perks.is_empty()
+        && variant.additional_sandbox_perks.is_empty();
     let edited = variant
         .sandbox_perks
         .iter()
@@ -695,8 +700,12 @@ fn resolve_plug(
     // that keeps its source's perks shows each visible one it leaves alone through a private copy.
     // A perk with an action becomes an unedited private perk and a declaration-only one a copy
     // without an action. The stock rows stay as they ship.
+    // A display-only replacement (`replace_effects` with no perk of its own, such as a frame
+    // renamed for an imported weapon) keeps only its source's visible declaration-only perks,
+    // which carry no action, so the inspect tooltip still has the plug's row: a stock frame's
+    // intrinsic perk is one (runtime key `811C9DC5`), and the tooltip shows nothing without it.
     let mut presented_perks = Vec::new();
-    if !variant.replace_effects
+    if (!variant.replace_effects || display_only)
         && (authored_name_hash.is_some() || authored_description_hash.is_some())
     {
         for &index in &source.perk_indices {
@@ -720,14 +729,24 @@ fn resolve_plug(
                 runtime_values: Vec::new(),
                 action_float_values: Vec::new(),
             };
+            let runtime_action = effect_action(sources, &unedited)?;
+            if display_only && runtime_action.is_some() {
+                // The replacement drops every source effect.
+                continue;
+            }
             let authored_perk_hash = allocate_identity_hash(
                 namespace,
                 &format!("{roles}/perk/{index}/definition"),
                 &mut occupied.perks,
                 None,
             )?;
-            let Some(runtime_action) = effect_action(sources, &unedited)? else {
+            let Some(runtime_action) = runtime_action else {
                 presented_perks.push((usize::from(index), authored_perk_hash));
+                if display_only {
+                    // A replacement writes only its effect rows, so the copy's source row joins
+                    // them for the copy to take its place.
+                    effect_indices.push(index);
+                }
                 continue;
             };
             private_perks.push(ResolvedPrivateSandboxPerk {

@@ -8,6 +8,8 @@
 //! | --- | --- | --- |
 //! | Locator for `3B7020` / `D534BC` | `+20` | `+40` |
 //! | Geometry | `8080250A` at `+28`, radius `+A8`, bound `8080246A` scale `+80` or `8080248B` | Sphere `808092B1` at `+48`, bound `808092C3` scale `+60` or `808092C4` |
+//! | Vortex geometry (sword spins) | `808030AB`, three dimensions `+A8`, word `+B4`, bound `80802649` at `+B8` | `808092AE` type 3, bound `808092C1` at `+18` |
+//! | Cone geometry (sword strikes) | `808022E0`, six dimensions `+A8`, bound `8080264C` at `+C0` | `808092AB` type 4, bound `808092BE` at `+20`, Havok shape `+28`, name `+2C` |
 //! | Broadphase block passed with the geometry to `5AD6E0` / `B94700` | `+30..+5F` | `+70..+9F` |
 //! | Relationship exclusion `+61`, scale `+64` and label filter `+68` | Source filters | Predicate `+50` |
 //!
@@ -22,6 +24,8 @@
 //! (`D55EE3..D55F0A`). Bit 6 needs the scale at `+64`, which that action has no field for. The
 //! source skips a masked candidate at collection, and native skips it at the action, after line
 //! of sight and work budgets count it.
+//!
+//! Attacker responses at source `+220` are native `+1D8`, see [`super::attacker`].
 //!
 //! Attachment actions create a graph on each surviving candidate, with the host as owner, and
 //! feed it the direction and spatial weight named at query `+1D0` (native `+188`). Source
@@ -53,25 +57,75 @@ enum Effect {
     Attach { graph: u32, mask: u8 },
 }
 
-/// A query sphere's bound.
+/// A query shape's bound.
 #[derive(Clone, Copy)]
 enum Bound {
     /// None, as 1,003 of the 2,094 stock native queries have.
     Absent,
     /// `8080246A` with its scale at `+80`, written as `808092C3` with the scale at `+60`.
     Scaled(f32),
-    /// `8080248B`, three method rows and its other fields at their defaults, written as
-    /// `808092C4` with its own defaults. Rise of Iron graph `80A6A699` and its native counterpart
-    /// `80C0EE13`, paired by kept spawns in automatic rifle trees, hold these bounds on the same
-    /// radius-2 sphere.
-    Default,
+    /// Three method rows and the other fields at their defaults, written as the native class
+    /// with its own defaults. A sphere's is `8080248B` (native `808092C4`): Rise of Iron graph
+    /// `80A6A699` and its native counterpart `80C0EE13`, paired by kept spawns in automatic rifle
+    /// trees, hold these bounds on the same radius-2 sphere. A vortex's is `80802649` (native
+    /// `808092C1`) and a cone's `8080264C` (native `808092BE`), as the source sword strikes and
+    /// Shadowkeep's sword frames hold them.
+    Default(u32),
+}
+
+/// A query's geometry.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// The radius of sphere `8080250A`, native `808092B1` (type 2).
+    Sphere(f32),
+    /// Vortex `808030AB`'s three dimensions and word, native `808092AE` (type 3). Supermassive
+    /// Vortex's (3, 2, 0.5) is the shape Shadowkeep's Vortex frame strike sequence `81A6AC0D`
+    /// queries.
+    Vortex([f32; 3], u32),
+    /// Cone `808022E0`'s six dimensions, native `808092AB` (type 4) with the baked Havok shape
+    /// and name of the stock cone of the same dimensions ([`CONES`]), or `None` for a private
+    /// shape ([`super::cone`]).
+    Cone([f32; 6], Option<(u32, u32)>),
+}
+
+/// Stock cone query shapes by dimensions: the Havok packfile (type 26/7) Shadowkeep bakes for
+/// each, and its name. Phoenix Uppercut's (1, 3.5, 17) is the cone of Shadowkeep's Adaptive frame
+/// uppercut strike sequence `81A6B5EF`. A plain cone without a stock shape takes a private one
+/// (Howling Flames' 2, 5, 25 on PS4); any other is refused.
+const CONES: [([f32; 6], u32, u32); 1] =
+    [([1.0, 3.5, 17.0, 0.0, 0.0, 0.0], 0x80BC8408, 0x8243579A)];
+
+/// The default-method bound at `bound` of source `class`, written as `native`: three method rows
+/// at `+00`, `+40` and `+60` naming the owner and the bound, the defaults between the first two
+/// and a zero word at `+80`.
+fn default_bound(owner: &Payload, bound: usize, class: u32, native: u32) -> Result<Bound> {
+    let owner_tag = owner.u32(owner.pointer(16)?)?;
+    for (method, row) in [(0u32, 0x00), (1, 0x40), (2, 0x60)] {
+        ensure!(
+            owner.u32(bound + row)? == class
+                && owner.u32(bound + row + 4)? == method
+                && owner.u32(bound + row + 8)? == owner_tag
+                && owner.u64(bound + row + 16)? == bound as u64
+                && owner.u32(bound + row + 24)? == class,
+            "Source query bound method row differs"
+        );
+    }
+    let fields = (0..8)
+        .map(|word| owner.u32(bound + 0x20 + word * 4))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        fields == [u32::MAX, u32::MAX, u32::MAX, 0, 0, 0, u32::MAX, 0]
+            && owner.u32(bound + 0x80)? == 0,
+        "Source query bound fields are not the defaults"
+    );
+    Ok(Bound::Default(native))
 }
 
 pub struct Query {
     source_offset: usize,
     flags: u32,
     locator: u8,
-    radius: f32,
+    shape: Shape,
     bound_shape: Bound,
     block: [u8; 48],
     budgets: [u8; 12],
@@ -80,6 +134,7 @@ pub struct Query {
     /// The relationship mask the damage actions apply, zero for none.
     exclusion: u8,
     actions: Vec<Action>,
+    attacker: super::attacker::Attacker,
     name: [u8; 16],
     shaping: Option<Program>,
     feedback: Option<u32>,
@@ -117,23 +172,63 @@ impl Query {
             (locator as usize) < declared && owner.u32(at + 0x24)? == 0,
             "Source query locator is undeclared"
         );
-        // Geometry: the radius-only shape and its scaled bound.
-        let shape = owner.pointer(at + 0x28)?;
-        ensure!(
-            owner.u32(shape - 4)? == 0x8080250A,
-            "Source query geometry is not the qualified sphere"
-        );
-        let radius = owner.f32(shape + 0xA8)?;
-        ensure!(
-            radius.is_finite() && radius > 0.0,
-            "Source query radius is invalid"
-        );
-        let bound_shape = if owner.u64(shape + 0xB0)? == 0 {
+        // Geometry: a sphere, a vortex or a cone, and its bound.
+        let geometry = owner.pointer(at + 0x28)?;
+        let dimensions = |count: usize| -> Result<Vec<f32>> {
+            let values = (0..count)
+                .map(|i| owner.f32(geometry + 0xA8 + i * 4))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                values.iter().all(|v| v.is_finite() && *v >= 0.0)
+                    && values[..2].iter().any(|v| *v > 0.0),
+                "Source query dimensions are invalid"
+            );
+            Ok(values)
+        };
+        let (shape, bound_field, bound_classes) = match owner.u32(geometry - 4)? {
+            0x8080250A => {
+                let radius = owner.f32(geometry + 0xA8)?;
+                ensure!(
+                    radius.is_finite() && radius > 0.0,
+                    "Source query radius is invalid"
+                );
+                (Shape::Sphere(radius), 0xB0, None)
+            }
+            // Vortex and cone layouts are measured on PS4 data only.
+            0x808030AB if crate::d1_roi::platform::ps4() => {
+                let d = dimensions(3)?;
+                (
+                    Shape::Vortex([d[0], d[1], d[2]], owner.u32(geometry + 0xB4)?),
+                    0xB8,
+                    Some((0x80802649, 0x808092C1)),
+                )
+            }
+            0x808022E0 if crate::d1_roi::platform::ps4() => {
+                let d = dimensions(6)?;
+                let d = [d[0], d[1], d[2], d[3], d[4], d[5]];
+                let stock = CONES
+                    .iter()
+                    .find(|(stock, _, _)| {
+                        stock
+                            .iter()
+                            .zip(&d)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    })
+                    .map(|&(_, havok, name)| (havok, name));
+                ensure!(
+                    stock.is_some() || super::cone::supported(&d),
+                    "Source query cone {d:?} has no stock Havok shape"
+                );
+                (Shape::Cone(d, stock), 0xC0, Some((0x8080264C, 0x808092BE)))
+            }
+            _ => anyhow::bail!("Source query geometry is not a sphere, vortex or cone"),
+        };
+        let bound_shape = if owner.u64(geometry + bound_field)? == 0 {
             Bound::Absent
         } else {
-            let bound = owner.pointer(shape + 0xB0)?;
-            match owner.u32(bound - 4)? {
-                0x8080246A => {
+            let bound = owner.pointer(geometry + bound_field)?;
+            match (owner.u32(bound - 4)?, bound_classes) {
+                (0x8080246A, None) => {
                     let scale = owner.f32(bound + 0x80)?;
                     ensure!(
                         scale.is_finite() && scale > 0.0,
@@ -141,29 +236,9 @@ impl Query {
                     );
                     Bound::Scaled(scale)
                 }
-                // Method rows of 32 bytes at `+00`, `+40` and `+60` name the owner and the bound.
-                // The fields between the first two rows and the word at `+80` hold the defaults.
-                0x8080248B => {
-                    let owner_tag = owner.u32(owner.pointer(16)?)?;
-                    for (method, row) in [(0u32, 0x00), (1, 0x40), (2, 0x60)] {
-                        ensure!(
-                            owner.u32(bound + row)? == 0x8080248B
-                                && owner.u32(bound + row + 4)? == method
-                                && owner.u32(bound + row + 8)? == owner_tag
-                                && owner.u64(bound + row + 16)? == bound as u64
-                                && owner.u32(bound + row + 24)? == 0x8080248B,
-                            "Source query bound method row differs"
-                        );
-                    }
-                    let fields = (0..8)
-                        .map(|word| owner.u32(bound + 0x20 + word * 4))
-                        .collect::<Result<Vec<_>>>()?;
-                    ensure!(
-                        fields == [u32::MAX, u32::MAX, u32::MAX, 0, 0, 0, u32::MAX, 0]
-                            && owner.u32(bound + 0x80)? == 0,
-                        "Source query bound fields are not the defaults"
-                    );
-                    Bound::Default
+                (0x8080248B, None) => default_bound(owner, bound, 0x8080248B, 0x808092C4)?,
+                (class, Some((source_class, native))) if class == source_class => {
+                    default_bound(owner, bound, source_class, native)?
                 }
                 _ => anyhow::bail!("Source query bound class differs"),
             }
@@ -191,7 +266,8 @@ impl Query {
             zero(owner, at + 0x1A8, at + 0x1C0)?
                 && owner.u64(at + 0x210)? == 0
                 && owner.u32(at + 0x218)? == u32::MAX
-                && zero(owner, at + 0x21C, at + 0x238)?
+                && zero(owner, at + 0x21C, at + 0x220)?
+                && zero(owner, at + 0x230, at + 0x238)?
                 && zero(owner, at + 0x23C, at + 0x290)?,
             "Source query has auxiliary, presentation or named damage references"
         );
@@ -259,6 +335,7 @@ impl Query {
             });
         }
         ensure!(!actions.is_empty(), "Source query has no action");
+        let attacker = super::attacker::Attacker::read(source, owner, at + 0x220)?;
         let feedback = match owner.u32(at + 0x238)? {
             u32::MAX => None,
             tag => {
@@ -277,7 +354,7 @@ impl Query {
             source_offset: at,
             flags: owner.u32(at + 8)?,
             locator: u8::try_from(locator)?,
-            radius,
+            shape,
             bound_shape,
             block: owner.bytes::<48>(at + 0x30)?,
             budgets: owner.bytes::<12>(at + 0xEC)?,
@@ -288,6 +365,7 @@ impl Query {
             ],
             exclusion,
             actions,
+            attacker,
             name: owner.bytes::<16>(at + 0x1D0)?,
             shaping: Program::read(owner, at + 0x1E0, false, 1)?,
             feedback,
@@ -321,7 +399,7 @@ impl Query {
             })
     }
 
-    /// Graphs the attachment actions create on candidates.
+    /// Graphs the attachment actions create on candidates, and the attacker responses'.
     pub fn graphs(&self) -> impl Iterator<Item = u32> + '_ {
         self.actions
             .iter()
@@ -329,6 +407,15 @@ impl Query {
                 Effect::Attach { graph, .. } => Some(graph),
                 Effect::Damage { .. } => None,
             })
+            .chain(self.attacker.graphs())
+    }
+
+    /// The start, end and angle of a cone that needs a private Havok shape.
+    pub fn private_cone(&self) -> Option<[f32; 3]> {
+        match self.shape {
+            Shape::Cone(d, None) => Some([d[0], d[1], d[2]]),
+            _ => None,
+        }
     }
 
     pub fn feedback(&self) -> Option<u32> {
@@ -337,7 +424,9 @@ impl Query {
 
     /// Fill a freshly allocated native query. Profile owners, attached private graphs and the
     /// feedback resource stay unresolved until the containing graph allocates their private
-    /// translations. An attached graph in `stock_graphs` is named directly.
+    /// translations. An attached graph in `stock_graphs` is named directly. With `scale`, the
+    /// first program of a damage action naming one of its profiles is multiplied by that native
+    /// input (see [`super::plan::Scale`]).
     pub fn write(
         &self,
         target: &mut Payload,
@@ -346,6 +435,7 @@ impl Query {
         (graphs, stock_graphs): (&BTreeMap<u32, String>, &BTreeMap<u32, u32>),
         feedback: Option<&str>,
         (locators, inputs): (&BTreeMap<u8, u8>, &BTreeMap<u32, u32>),
+        scale: Option<(u32, &BTreeSet<u32>)>,
     ) -> Result<Vec<ResourcePatch>> {
         target.bytes::<0x520>(event)?;
         let instance = usize::try_from(target.u64(event + 8)?)?;
@@ -379,13 +469,51 @@ impl Query {
             event + 0x40,
             &u32::from(locator).to_le_bytes(),
         )?;
-        // Native sphere and an optional bound. The bound's four method rows name this owner and
+        // Native shape and an optional bound. The bound's method rows name this owner and
         // object.
         let owner = output.u32(output.pointer(16)?)?;
-        let sphere = native::object(&mut output, 0x808092B1, 16)?;
-        put(&mut output.0, sphere, &2u32.to_le_bytes())?;
-        put(&mut output.0, sphere + 4, &self.radius.to_le_bytes())?;
-        native::relative(&mut output, event + 0x48, sphere)?;
+        let (shape, bound_field) = match self.shape {
+            Shape::Sphere(radius) => {
+                let shape = native::object(&mut output, 0x808092B1, 16)?;
+                put(&mut output.0, shape, &2u32.to_le_bytes())?;
+                put(&mut output.0, shape + 4, &radius.to_le_bytes())?;
+                (shape, shape + 8)
+            }
+            Shape::Vortex(dimensions, word) => {
+                let shape = native::object(&mut output, 0x808092AE, 0x20)?;
+                put(&mut output.0, shape, &3u32.to_le_bytes())?;
+                for (i, value) in dimensions.iter().enumerate() {
+                    put(&mut output.0, shape + 4 + i * 4, &value.to_le_bytes())?;
+                }
+                put(&mut output.0, shape + 0x10, &word.to_le_bytes())?;
+                (shape, shape + 0x18)
+            }
+            Shape::Cone(dimensions, stock) => {
+                let shape = native::object(&mut output, 0x808092AB, 0x30)?;
+                put(&mut output.0, shape, &4u32.to_le_bytes())?;
+                for (i, value) in dimensions.iter().enumerate() {
+                    put(&mut output.0, shape + 4 + i * 4, &value.to_le_bytes())?;
+                }
+                let (havok, name) = match stock {
+                    Some(stock) => stock,
+                    None => {
+                        let cone = [dimensions[0], dimensions[1], dimensions[2]];
+                        patches.push(ResourcePatch {
+                            offset: shape + 0x28,
+                            symbol: super::cone::symbol(cone),
+                            source: super::cone::TEMPLATE,
+                            source_class: super::cone::CLASS,
+                            native_class: super::cone::CLASS,
+                        });
+                        (u32::MAX, super::cone::name(cone))
+                    }
+                };
+                put(&mut output.0, shape + 0x28, &havok.to_le_bytes())?;
+                put(&mut output.0, shape + 0x2C, &name.to_le_bytes())?;
+                (shape, shape + 0x20)
+            }
+        };
+        native::relative(&mut output, event + 0x48, shape)?;
         // Each method row names this owner and the bound object.
         let rows = |output: &mut Payload, bound: usize, class: u32, rows: &[usize]| -> Result<()> {
             for (method, &row) in rows.iter().enumerate() {
@@ -406,16 +534,17 @@ impl Query {
             Bound::Absent => {}
             Bound::Scaled(scale) => {
                 let bound = native::object(&mut output, 0x808092C3, 104)?;
-                native::relative(&mut output, sphere + 8, bound)?;
+                native::relative(&mut output, bound_field, bound)?;
                 rows(&mut output, bound, 0x808092C3, &[0, 24, 48, 72])?;
                 put(&mut output.0, bound + 0x60, &scale.to_le_bytes())?;
             }
             // Rows at `+00`, `+30` and `+48`, and between the first two the defaults stock
-            // `80C0EE13` holds: four `FFFFFFFF` words and eight zero bytes.
-            Bound::Default => {
-                let bound = native::object(&mut output, 0x808092C4, 96)?;
-                native::relative(&mut output, sphere + 8, bound)?;
-                rows(&mut output, bound, 0x808092C4, &[0, 0x30, 0x48])?;
+            // `80C0EE13` holds: four `FFFFFFFF` words and eight zero bytes. Shadowkeep's vortex
+            // `808092C1` and cone `808092BE` bounds hold the same.
+            Bound::Default(class) => {
+                let bound = native::object(&mut output, class, 96)?;
+                native::relative(&mut output, bound_field, bound)?;
+                rows(&mut output, bound, class, &[0, 0x30, 0x48])?;
                 put(&mut output.0, bound + 0x18, &[0xFF; 16])?;
                 put(&mut output.0, bound + 0x28, &[0; 8])?;
             }
@@ -477,13 +606,13 @@ impl Query {
             put(&mut output.0, node + 8, &u32::MAX.to_le_bytes())?;
             // The source programs fill the first two. The native-only third fills request `+0C`
             // with the zero stock damage actions evaluate.
+            let scaled = scale.filter(|(_, scaled)| profile.is_some_and(|p| scaled.contains(&p)));
             for (offset, program) in [0x28, 0x68].into_iter().zip(scales) {
-                Program::write(
-                    Some(&program.mapped(inputs)?),
-                    &mut output,
-                    node + offset,
-                    true,
-                )?;
+                let mut program = program.mapped(inputs)?;
+                if let (0x28, Some((input, _))) = (offset, scaled) {
+                    program = program.scaled(input)?;
+                }
+                Program::write(Some(&program), &mut output, node + offset, true)?;
             }
             Program::write(
                 Some(&Program::constant(0.0, 1)),
@@ -502,6 +631,23 @@ impl Query {
                     source: profile,
                     source_class: 0x80800861,
                     native_class: 0x80809C36,
+                });
+            }
+        }
+        for (offset, graph) in self.attacker.write(&mut output, event + 0x1D8)? {
+            if let Some(&stock) = stock_graphs.get(&graph) {
+                put(&mut output.0, offset, &stock.to_le_bytes())?;
+            } else {
+                let symbol = graphs
+                    .get(&graph)
+                    .context("Query attacker response graph has no private translation")?;
+                dependency::symbol(symbol)?;
+                patches.push(ResourcePatch {
+                    offset,
+                    symbol: symbol.clone(),
+                    source: graph,
+                    source_class: 0x80800734,
+                    native_class: 0x80809C0F,
                 });
             }
         }

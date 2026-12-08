@@ -87,12 +87,15 @@ fn vectors(source: &Payload, at: usize) -> Result<Vec<u8>> {
 /// Source pixel programs read its rows 4, 6 and 7, which the two builds' producers fill alike
 /// for corresponding scene inputs. Native row 5 holds a scene vector where the source writes
 /// zero, so a read of it is refused.
+/// A render quad's programs read the `decal` scope's buffer (`decal`: source slot and rows)
+/// where particle vertex programs read the model's rows.
 fn scene_inputs(
     code: &[u8],
     stage: Stage,
     values: usize,
     transparent: bool,
     advanced: Option<u32>,
+    decal: Option<(u32, u32)>,
 ) -> Result<()> {
     let range = dxbc::chunk(code, b"SHEX")?
         .or(dxbc::chunk(code, b"SHDR")?)
@@ -117,6 +120,10 @@ fn scene_inputs(
             let admitted = match (stage, slot) {
                 (_, 0) => {
                     usize::try_from(row)? < values || declared && usize::try_from(row)? <= values
+                }
+                (_, slot) if decal.is_some_and(|(of, _)| of == slot) => {
+                    let rows = decal.map_or(0, |(_, rows)| rows);
+                    row < rows || declared && row <= rows
                 }
                 (Stage::Vertex, 11) => row < 7 || declared && row <= 8,
                 (Stage::Vertex, 12) => row < 8 || declared && row <= 10,
@@ -178,6 +185,25 @@ impl Source {
         records: (u8, bool),
         native: &mut Reader,
     ) -> Result<Material> {
+        self.effect_material(tag, Fetch::Records(records), native)
+    }
+
+    /// A PS4 sequence quad's material (`sequence::quad`), paired with its quad resource
+    /// `quad`. Its vertex program fetches the quad stream Shadowkeep's render quad techniques
+    /// declare ([`QUAD`]), one element per fetch in order, and the material otherwise converts
+    /// as a particle material does: the same scopes (`frame`, `view`, transparent depth) and
+    /// stages (vertex at stage 0, pixel at stage 4, as the stock quad techniques hold them).
+    pub fn quad_material(&self, tag: u32, quad: u32, native: &mut Reader) -> Result<Material> {
+        ensure!(
+            self.platform() == 7,
+            "Source quad materials convert on PS4 only"
+        );
+        let mut material = self.effect_material(tag, Fetch::Quad, native)?;
+        material.definition = Some(quad);
+        Ok(material)
+    }
+
+    fn effect_material(&self, tag: u32, fetch: Fetch, native: &mut Reader) -> Result<Material> {
         // PS4 materials keep the Xbox One fields with GCN programs, which lift to SM5 here
         // before the same checks and rewrites the Xbox One bytecode takes.
         let ps4 = self.platform() == 7;
@@ -191,7 +217,7 @@ impl Source {
             "Source particle material extent differs"
         );
         let lifted = ps4
-            .then(|| self.particle_lift(&source, records))
+            .then(|| self.particle_lift(&source, fetch))
             .transpose()?;
         let globals = expression::Globals::read(self, native)?;
         for from in [0xC8, 0x168, 0x208] {
@@ -208,8 +234,29 @@ impl Source {
             &(source.u32(12)? & 0x00FF_FFFF).to_le_bytes(),
         )?;
         output.0[0x27] = 0;
-        // `frame`, `view` and `rigid_model` are ordinals 0 to 2 in both builds.
-        let qualified = 0b111 | 1 << globals.depth.index | 1 << globals.advanced.index;
+        // Low-resolution transparent particles: Rise of Iron marks them 0x90 at +0x20, every
+        // one with near and far layer pixel outputs (22 of 22 converted), where Shadowkeep's
+        // 2,231 stock ones hold 0x00 (16,498 full-resolution ones 0x88 in both builds). Only
+        // 0x00 draws with the native layer blend, which keeps the coverage targets as
+        // transmittance; 0x90 drew in the low-resolution pass with plain premultiplied blend
+        // on all four targets, so the composite never saw the particles' coverage.
+        if ps4 && matches!(fetch, Fetch::Records(_)) && output.0[0x20] == 0x90 {
+            output.0[0x20] = 0;
+        }
+        // `frame`, `view` and `rigid_model` are ordinals 0 to 2 in both builds. Render quads
+        // draw with the `decal` scope as well.
+        let decal = match fetch {
+            Fetch::Quad => Some(
+                globals
+                    .decal
+                    .context("The decal scopes of the two builds differ")?,
+            ),
+            Fetch::Records(_) => None,
+        };
+        let qualified = 0b111
+            | 1 << globals.depth.index
+            | 1 << globals.advanced.index
+            | decal.map_or(0, |scope| 1 << scope.index);
         for at in [0x18, 0x1C] {
             let mask = source.u32(at)?;
             ensure!(
@@ -269,7 +316,11 @@ impl Source {
             packet_bytes = packet_bytes.max(emitter_bytes(&source.0[range.clone()])?);
             let plates = std::array::from_fn(|_| String::new());
             let detail = std::array::from_fn(|_| String::new());
-            let mut expression = expression::particle(
+            let translate = match fetch {
+                Fetch::Quad => expression::quad,
+                Fetch::Records(_) => expression::particle,
+            };
+            let mut expression = translate(
                 &source.0[range],
                 vectors(&source, from + 0x38)?,
                 &expression::Inputs {
@@ -297,8 +348,18 @@ impl Source {
                 Some(lifted) => lifted.pixel.as_slice(),
                 None => &shader_source.0[shader_source.array_range(8, 1, Some(0x80800009))?],
             };
-            scene_inputs(code, stage, values.len() / 16, transparent, advanced)?;
+            scene_inputs(
+                code,
+                stage,
+                values.len() / 16,
+                transparent,
+                advanced,
+                decal.map(|scope| (scope.source, scope.rows)),
+            )?;
             let mut bytecode = shader::compact(code)?;
+            if let Some(scope) = &decal {
+                bytecode = shader::decal_scope(&bytecode, scope)?;
+            }
             if stage == Stage::Pixel {
                 bytecode = shader::light_samples(&bytecode, &globals.light_samples)?;
                 if transparent {
@@ -344,11 +405,7 @@ impl Source {
     /// particle's appearance records (`records`: rows, and whether a model's mesh streams follow
     /// them), one Float4 per row, where the Xbox One program declares `TEXCOORD0` onward: fetch
     /// element k is appearance row k.
-    fn particle_lift(
-        &self,
-        source: &Payload,
-        records: (u8, bool),
-    ) -> Result<crate::d1_roi::gcn::Lifted> {
+    fn particle_lift(&self, source: &Payload, fetch: Fetch) -> Result<crate::d1_roi::gcn::Lifted> {
         let (vertex, pixel) = (source.u32(0x28)?, source.u32(0x2A8)?);
         let mut cubes = std::collections::BTreeSet::new();
         for row in source.array(0x2A8 + 0x10, 8, Some(0x80801B28))? {
@@ -357,10 +414,29 @@ impl Source {
                 cubes.insert(u8::try_from(source.u32(row)?)?);
             }
         }
-        crate::d1_roi::gcn::lift_records(self, vertex, pixel, records, &cubes)
-            .context("PS4 particle programs do not lift")
+        match fetch {
+            Fetch::Records(records) => {
+                crate::d1_roi::gcn::lift_records(self, vertex, pixel, records, &cubes)
+                    .context("PS4 particle programs do not lift")
+            }
+            Fetch::Quad => crate::d1_roi::gcn::lift(self, vertex, pixel, &QUAD, &cubes)
+                .context("PS4 quad programs do not lift"),
+        }
     }
 }
+
+/// What a lifted vertex program fetches: particle appearance records (rows, and whether a
+/// model's mesh streams follow them), or the render quad stream.
+#[derive(Clone, Copy)]
+enum Fetch {
+    Records((u8, bool)),
+    Quad,
+}
+
+/// The vertex elements of Shadowkeep's render quad techniques (`80806E53` slots, e.g. vertex
+/// program `80FDAC47`): `POSITION0`, `TEXCOORD0`, `NORMAL0`, `TEXCOORD1` and `TEXCOORD2`, in
+/// stream order. Rise of Iron quad programs fetch five elements of 3, 3, 4, 3 and 3 lanes.
+const QUAD: [(u8, u8); 5] = [(0, 0), (5, 0), (3, 0), (5, 1), (5, 2)];
 
 type ShaderResources = (BTreeMap<u32, u32>, Vec<u32>);
 

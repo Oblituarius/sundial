@@ -6,6 +6,10 @@
 //! wires presentation sequence `80FA302E`: each of its seven inputs reads the bank channel of its
 //! name, five of them inherited. An input without a provider leaves its channel container's
 //! source empty, and the channel consumer faults when the sequence first reads it.
+//!
+//! A translated sequence's native-only inputs (its evidence `native_inputs`) are open the same
+//! way and read the bank channel of their name, as stock sword strike bank `81529238` inherits
+//! `C5CE4D9F` for strike sequence `81A6AC31`.
 use super::*;
 
 /// A retained sequence's open input: its owner, input definition and name.
@@ -43,14 +47,31 @@ pub(super) fn connect(
     Ok(())
 }
 
-/// Every input of a retained stock sequence that no row connects, in component and declaration
-/// order, main inputs before auxiliary ones.
+/// Every input of a retained stock sequence, and every native-only input of a translated one,
+/// that no row connects, in component and declaration order, main inputs before auxiliary ones.
 fn open_inputs(components: &[Component], rows: &[links::Connection]) -> Result<Vec<Open>> {
     let mut open = Vec::new();
-    for component in components.iter().filter(|component| {
-        component.family == Family::Sequence
-            && component.evidence.get("retained_stock_owner").is_some()
-    }) {
+    for component in components
+        .iter()
+        .filter(|component| component.family == Family::Sequence)
+    {
+        let retained = component.evidence.get("retained_stock_owner").is_some();
+        let native = component
+            .evidence
+            .get("native_inputs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|input| {
+                input["definition"]
+                    .as_u64()
+                    .context("Native input definition")
+                    .and_then(|at| Ok(usize::try_from(at)?))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        if !retained && native.is_empty() {
+            continue;
+        }
         let (_, definition) = pair(&component.payload)?;
         let mut definitions = component
             .payload
@@ -61,6 +82,9 @@ fn open_inputs(components: &[Component], rows: &[links::Connection]) -> Result<V
                 .array(definition + 0x2B8, 40, Some(0x80809789))?,
         );
         for definition in definitions {
+            if !retained && !native.contains(&definition) {
+                continue;
+            }
             let connected = rows.iter().any(|row| {
                 row.consumer.object.is_some_and(|object| {
                     object.owner == component.id

@@ -150,6 +150,14 @@ pub(crate) fn compatibility(source: &Value, native: &Value) -> Value {
             }
             _ => {
                 entry["sounds"] = event["sounds"].clone();
+                // The donor declares the hash, but none of its sounds has media of its own, as
+                // sniper ready part `54CA11B1` of stock group `80BC03C7` (sound `80BBE3EF`).
+                if native_events
+                    .iter()
+                    .any(|(_, candidate)| candidate["hash"] == event["hash"])
+                {
+                    entry["native_without_media"] = json!(true);
+                }
                 missing.push(entry)
             }
         }

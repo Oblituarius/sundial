@@ -8,26 +8,33 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod animation;
+pub(crate) mod attacker;
 mod camera;
 pub mod completion;
 mod condition;
+pub(crate) mod cone;
+pub(crate) mod decal;
 mod feedback;
 pub mod hud;
 pub mod input;
+pub(crate) mod light;
 mod locator;
 mod numeric;
 pub mod owner;
 pub mod particle;
 mod plan;
 mod profile;
+pub(crate) mod quad;
 mod program;
 pub mod query;
+pub(crate) mod overlay;
+mod shake;
 mod signal;
 pub mod sound;
 pub mod spawn;
 mod table;
 pub use locator::Locators;
-pub use plan::{ActionKey, Bindings, Plan, Prepared};
+pub use plan::{ActionKey, Bindings, Plan, Prepared, Scale};
 
 /// A checked event body still needs its containing graph to allocate this private resource.
 pub struct ResourcePatch {
@@ -240,8 +247,9 @@ impl Topology {
             Some(0x80800927),
         )?;
         let native_inputs = target.array(target.pointer(24)? + 0x188, 40, Some(0x80809789))?;
+        // Native-only inputs (`Scale`) follow the source's, which keep their ordinals.
         ensure!(
-            native_inputs.len() == self.inputs,
+            native_inputs.len() >= self.inputs,
             "Native sequence inputs do not match source ordinals"
         );
         for (from, to) in source_inputs.into_iter().zip(native_inputs) {

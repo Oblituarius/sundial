@@ -315,11 +315,20 @@ impl Roles<'_> {
         channel: u32,
     ) -> Result<links::Connection> {
         let provider_family = provider.family;
-        ensure!(channel == 0, "Channel input getter reads another output");
+        ensure!(
+            channel == 0,
+            "Channel input getter reads another output: {} channel {channel}, consumer offset {:X}, provider offset {:X}",
+            provider_family.name(),
+            row.consumer.offset,
+            row.provider.offset
+        );
+        // A receiver's getters follow the source rows, so a bank reading several receiver rows,
+        // as Rise of Iron sword strike bank `8165E1C8` reads two, takes the template's row once.
         let template_row = self
             .template
             .row((Family::Channel, 0x808097A8), (provider_family, 0x80809AE1))
-            .ok();
+            .ok()
+            .filter(|row| provider_family != Family::Receiver || !used.contains(&row.0));
         if let Some((index, _, _, native_channel)) = template_row {
             ensure!(
                 used.insert(index) && native_channel == 0,

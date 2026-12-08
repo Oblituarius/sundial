@@ -8,6 +8,7 @@ mod marker;
 mod ornament;
 mod sockets;
 mod stats;
+mod sword;
 
 /// A source weapon's presentation content: its entity, its unique content owner (resource class
 /// `8080248D`) and the `0x140`-byte row its pattern's content key selects among the keyed
@@ -322,8 +323,34 @@ impl Source {
             bases.len()
         ));
         let mut reader = Reader::discovery(native, &output.join("rig-checks"), false)?;
+        // A PS4 sword's special heavy attack lives in its own sword components, which do not
+        // import. The native runtime's frame supplies the heavy attack, so bases whose frame
+        // stands in for the special come first, in the caller's order (user, 2026-11-23).
+        let special = if self.platform() == 7 {
+            perk::sword_special(self, &source)?
+        } else {
+            None
+        };
+        let mut ordered = bases.to_vec();
+        let mut sword = Value::Null;
+        if let Some(special) = special {
+            let mut matching = Vec::new();
+            for &base in bases {
+                crate::cancellation::check()?;
+                if crate::tiger::shadowkeep::intrinsic_plug(&mut reader, base)?
+                    == Some(special.frame)
+                {
+                    matching.push(base);
+                }
+            }
+            ordered.retain(|base| !matching.contains(base));
+            ordered.splice(0..0, matching.iter().copied());
+            sword = json!({"special":special.name,"key":format!("{:08X}", special.key),
+                "frame":special.frame_name,"frame_plug":format!("{:08X}", special.frame),
+                "matching_bases":matching.iter().map(|base| format!("{base:08X}")).collect::<Vec<_>>()});
+        }
         let mut refused = Vec::new();
-        for (index, &base) in bases.iter().enumerate() {
+        for (index, &base) in ordered.iter().enumerate() {
             crate::cancellation::check()?;
             progress(format!(
                 "Checking native runtime {} of {}…",
@@ -351,7 +378,8 @@ impl Source {
             fs::write(
                 output.join("native-base-selection.json"),
                 serde_json::to_vec_pretty(
-                    &json!({"selected":base,"requires_kinetic":kinetic,"rejected":refused}),
+                    &json!({"selected":base,"requires_kinetic":kinetic,"rejected":refused,
+                        "sword_special":sword}),
                 )?,
             )?;
             reader.finish()?;
@@ -537,6 +565,12 @@ impl Source {
             )?;
         }
         progress("Converting third-person poses…".into());
+        // A PS4 sword special that swings another frame's grounded heavy attack (`SwordHeavy`).
+        let sword_heavy = if crate::d1_roi::platform::ps4() {
+            perk::sword_special(self, source)?.and_then(|special| special.heavy.as_ref())
+        } else {
+            None
+        };
         match super::animation::character::prepare(
             self,
             &source["runtime"],
@@ -544,6 +578,7 @@ impl Source {
             &native_rig,
             &directory,
             key(&format!("d1/character/{private_item:08X}")),
+            sword_heavy.map(|heavy| (heavy.profile, heavy.action)),
         ) {
             Ok(character) => {
                 first_person_animation["character"] = character;
@@ -572,6 +607,22 @@ impl Source {
         assembly.audio_assets = runtime_animation
             .as_object_mut()
             .and_then(|v| v.remove("audio_assets"));
+        // A PS4 sword's source action values on the donor's sword controller rows. They come
+        // before the projectile audio, which a retained spawned projectile's cues join.
+        let sword_rows = if crate::d1_roi::platform::ps4() {
+            let element = perk::flash_element(self, source)?;
+            Some(sword::rows_section(
+                &mut assembly,
+                source,
+                &native_rig,
+                element,
+                sword_heavy.map(|heavy| (heavy.controller, heavy.action)),
+                // Whether the character profile routes the grounded heavy to the source slam.
+                first_person_animation["character"]["sword_heavy_action"].is_u64(),
+            ))
+        } else {
+            None
+        };
         prepare_projectile_audio(&mut assembly, &mut firing, &mut firing_effect)?;
         progress("Translating source perks…".into());
         let (columns, variants, perks, damage) =
@@ -635,6 +686,26 @@ impl Source {
                     |error| json!({"status":"error","reason":format!("{error:#}")}),
                 );
         }
+        // A PS4 sword's source action values on the donor's sword controller rows. A row set
+        // that changes nothing, or a controller it cannot read, keeps the native rows and says so.
+        if let Some(sword_rows) = sword_rows {
+            match sword_rows {
+                Ok(Some(section))
+                    if section["patches"].as_array().is_some_and(|p| !p.is_empty()) =>
+                {
+                    graph["sword_rows"] = section;
+                }
+                Ok(Some(section)) => {
+                    graph["sword_translation"] = json!({"status":"native","reason":"Source values equal the native rows","report":section["report"]});
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    crate::cancellation::check()?;
+                    graph["sword_translation"] =
+                        json!({"status":"native","reason":format!("{error:#}")});
+                }
+            }
+        }
         // Shadowkeep's Kinetic slot icons face the other way from Rise of Iron's, so the icon of
         // a weapon assigned that slot is mirrored. A slot the source leaves open is the donor's
         // (equipment bucket 0 is Kinetic). The graph reference below fingerprints the icon, so
@@ -660,6 +731,16 @@ impl Source {
             5 => "exotic",
             _ => anyhow::bail!("Unknown source weapon rarity"),
         };
+        // Button glyphs in the source text become the player's own bindings.
+        let mut variants = variants;
+        crate::d1_roi::localization::native_input_variants(
+            variants
+                .as_array_mut()
+                .context("Weapon socket plug variants")?,
+            crate::d1_roi::localization::InputContext {
+                sword: sword::is_sword(source),
+            },
+        );
         let mut recipe = json!({"schema":1,"namespace":namespace,"identity":identity,"name":weapon.name,
             "type_name":weapon.kind,"flavor":weapon.flavor,"collection_placement":"sunrise_badge",
             "donor":{"item_hash":format!("0x{donor:08X}")},"source":"Source: Rise of Iron",

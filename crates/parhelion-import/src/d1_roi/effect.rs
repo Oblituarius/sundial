@@ -96,16 +96,56 @@ pub use shared::{OMITTED, Resources, Shared, merge, occurrences};
 /// is the only one of 35 stock graphs with exactly those families that also has those three rows,
 /// that bank shape, a built-in network and a one-row receiver, the form of With a Laser Beam's
 /// `80A88C36`, whose network is built-in.
-const TEMPLATES: [u32; 20] = [
+/// `80B80596` has network `80C709E1`, receiver `80BBD023`, effect context `80C70B84`, a sequence,
+/// category `80C70C0E` and channel bank `80BC2E3C`, the bank's getter reading the receiver and the
+/// sequence reading the bank, with no connection to the context. It is one of 84 stock graphs
+/// with a network, receiver, sequence, category and channel bank and more owners (none has only
+/// those), the first in index order without a status, and the form of Rise of Iron sword strikes `80A88E3A` and `80A88E3B` once the context leaves.
+/// `8161E63E` has network `80C70CAE`, a status of lifetime receiver policy 0, sequence `8161E64B`,
+/// incoming damage `8161E64C` (a program without named inputs and one row whose label predicate
+/// is a compiled mask record) and channel bank `815B8E48`. Of the 22 stock graphs with exactly
+/// those families it is the first in index order with all four, the form of Howling Flames' burn
+/// `80A88FDF` (one row excluding a label, factor 1.15): the others hold an attached network
+/// (`80BFD5C1`), policy 2, a named input, or an unset predicate.
+const TEMPLATES: [u32; 22] = [
     0x81A69987, 0x80BB7555, 0x8152BB5C, 0x80BFA463, 0x80B80F16, 0x80BC299F, 0x80FF06FD, 0x80C1934A,
     0x81A699C6, 0x80B810D2, 0x80FF0758, 0x80B5839E, 0x80FEEBEF, 0x815B5BC7, 0x8162AB5C, 0x80BAB153,
-    0x80EFAE57, 0x80FD754E, 0x80B81ACE, 0x80C199A2,
+    0x80EFAE57, 0x80FD754E, 0x80B81ACE, 0x80C199A2, 0x80B80596, 0x8161E63E,
 ];
 
 /// Template owners with no source counterpart, left out of the translated graph. Category provider
 /// class `808094A4` feeds only the stock category's `80809BD9` request, which stock graphs such as
 /// `80B83905` and `80B8070F` leave unbound, as the source category's request is.
 const TEMPLATE_ONLY: [u32; 1] = [0x808094A4];
+
+/// Template owners with no source counterpart that the translated graph keeps as stock owners.
+/// Class `80804A9D`'s only owner, `80FDAA86`, is in every stock sword strike entity
+/// (`80BBC323`, `80BC840D`, `81A6AC0E`, `81A6B5F3`, `81A6B5F6`) and in 40 stock graphs, weapon
+/// impacts among them, and holds no translated value. It keeps its stock tag, which only a graph
+/// without a replication resource allows.
+const TEMPLATE_KEPT: [u32; 1] = [0x80804A9D];
+
+/// The native shape of a Rise of Iron sword strike, the graph a sword attack row's strike entity
+/// names. Stock sword strikes such as Crown-Splitter's `80BBC323` hold `80FDAA86`, a sequence, a
+/// category and a channel bank, without a network or a replication resource. The source strikes
+/// `80A88E3A`, `80A88E3B` and `80A88E3C` add network `80AAE3A6`, which no row connects, and
+/// receiver `81656712`, which takes the controller's values `46AE1304` and `9575DE99` into the
+/// bank. Graph `80B80B18` holds a receiver, `80FDAA86`, an effect context, a sequence, a category
+/// and a channel bank without a network or a replication resource, so a strike keeps its
+/// receiver and leaves the network out. The shape alone does not scale damage with the weapon
+/// (in game on 2026-11-27 a 3.6 strike dealt 519 in either shape): [`WEAPON_DAMAGE`] does.
+pub(crate) const STRIKE_TEMPLATE: u32 = 0x80B8_0B18;
+
+/// The weapon damage a stock sword strike multiplies its damage by. Sword controller resource
+/// `81529229` (class `808043D2`) inherits `C5CE4D9F` and exports it unchanged (`3C 01 3E 00`)
+/// beside Warrior of Light's `4ACDED94`. Crown-Splitter strike bank `81529238` inherits it, and
+/// the first program of strike sequence `81A6AC31`'s damage action (profile `80EF2A6A`, 3.6) is
+/// that input alone (`3C 01 3E 00`). The source strike's first program is `0.25 * 4ACDED94 + 1`
+/// with no weapon term: Rise of Iron sword amounts are absolute (light swing 180), while native
+/// sword amounts are multiples of this input. In game on 2026-11-27 a translated 3.6 strike dealt
+/// 519 (143.93 per unit) and Crown-Splitter's own 3.6 strike 265,723, so sword profiles in
+/// native units (see `damage_profile::sword_scale`) multiply their strike damage by it.
+pub(crate) const WEAPON_DAMAGE: u32 = 0xC5CE_4D9F;
 
 /// Templates tried only when no listed template fits, which may lack a framework family the
 /// source has. `80C00348` holds the stock network `80C709E1`, a Duration host, a sequence and the
@@ -164,8 +204,11 @@ const FRAMEWORK: [(u32, u32); 7] = [
 /// Force Multiplier's created-graph bank `80A74B3F`. A scan of all 240,543 stock owners found them
 /// among a few banks of each shape. Bank `80B4681D` (graph `80B4681E`) has one incoming declaration
 /// it also exports publicly at `+F8`, the shape of source bank `80A89155` that In Your Element and
-/// Bomb Disposal Shield share.
-const BANKS: [(u32, u32); 9] = [
+/// Bomb Disposal Shield share. Bank `80BFCC98` (graph `80BCCB47`, one of 12 banks of its shape)
+/// has two incoming declarations and a third computed from the second by pass-through `3C 00 3E
+/// 00`, exporting the first and the third, the shape of Rise of Iron sword strike bank `8165E1C8`
+/// once its export of the first leaves: no stock bank has incoming `0, 1` and only `2` public.
+const BANKS: [(u32, u32); 10] = [
     (0x80BC2F21, 0x80BC38B7),
     (0x80B81B42, 0x815B204C),
     (0x80B82431, 0x80C001F6),
@@ -175,6 +218,7 @@ const BANKS: [(u32, u32); 9] = [
     (0x80B8070F, 0x80BC2E5B),
     (0x80B3A133, 0x80B74225),
     (0x80B4681E, 0x80B4681D),
+    (0x80BCCB47, 0x80BFCC98),
 ];
 
 /// Stock Duration hosts for source hosts whose lifetime form the template host lacks, with the
@@ -220,6 +264,8 @@ enum Family {
     Volume,
     /// A component that owns a child action controller for its lifetime.
     Nested,
+    /// A [`TEMPLATE_KEPT`] owner, which keeps its stock tag.
+    Kept,
 }
 
 impl Family {
@@ -239,6 +285,7 @@ impl Family {
             Self::IncomingDamage => "incoming",
             Self::Volume => "volume",
             Self::Nested => "nested",
+            Self::Kept => "kept",
         }
     }
 }
@@ -486,6 +533,8 @@ struct Template {
     /// [`TEMPLATE_ONLY`] owners. Both leave the translated graph with their rows.
     sequences: BTreeSet<u32>,
     dropped: BTreeSet<u32>,
+    /// [`TEMPLATE_KEPT`] owners with their template ordinals.
+    kept: Vec<(usize, u32, Payload)>,
 }
 
 impl Template {
@@ -495,10 +544,16 @@ impl Template {
         let mut owners = BTreeMap::new();
         let mut sequences = BTreeSet::new();
         let mut dropped = BTreeSet::new();
+        let mut kept = Vec::new();
         for (ordinal, &owner) in links.components.iter().enumerate() {
             let payload = (*native.tag(owner, Some(0x80809C36))?).clone();
-            if TEMPLATE_ONLY.contains(&payload.u32(pair(&payload)?.0 - 4)?) {
+            let class = payload.u32(pair(&payload)?.0 - 4)?;
+            if TEMPLATE_ONLY.contains(&class) {
                 dropped.insert(owner);
+                continue;
+            }
+            if TEMPLATE_KEPT.contains(&class) {
+                kept.push((ordinal, owner, payload));
                 continue;
             }
             let family = native_family(native, &payload)?;
@@ -518,6 +573,7 @@ impl Template {
             owners,
             sequences,
             dropped,
+            kept,
         })
     }
 
@@ -603,7 +659,9 @@ pub fn translate(
     symbol: &str,
     base: u32,
 ) -> Result<Graph> {
-    translate_without(source, native, shared, envelopes, tag, symbol, base, None)
+    translate_without(
+        source, native, shared, envelopes, tag, symbol, base, None, false,
+    )
 }
 
 /// The graph's unconnected modifier bank, when no template holds the graph's owner families with
@@ -626,6 +684,8 @@ pub fn detachable_modifier(source: &Source, native: &mut Reader, tag: u32) -> Re
 
 /// [`translate`] with `detached`, an owner [`detachable_modifier`] named, left out. The caller
 /// attaches that bank beside the graph.
+/// With `strike`, the graph is a sword strike in the native strike shape (see
+/// [`STRIKE_TEMPLATE`]).
 #[allow(clippy::too_many_arguments)]
 pub fn translate_without(
     source: &Source,
@@ -636,6 +696,7 @@ pub fn translate_without(
     symbol: &str,
     base: u32,
     detached: Option<u32>,
+    strike: bool,
 ) -> Result<Graph> {
     let mut intake = intake::read(source, tag)?;
     if let Some(bank) = detached {
@@ -645,7 +706,15 @@ pub fn translate_without(
         );
         intake.detach(bank);
     }
-    let choice = choice::choose(native, &intake.owners, &intake.families)?;
+    // A sword strike takes the native strike shape, without its network (see `STRIKE_TEMPLATE`).
+    let choice = if strike {
+        for network in intake.unconnected(Family::Network) {
+            intake.detach(network);
+        }
+        choice::forced(native, STRIKE_TEMPLATE, &intake.families)?
+    } else {
+        choice::choose(native, &intake.owners, &intake.families)?
+    };
     intake.check_unconnected()?;
     let scope = component::Scope {
         source,
@@ -655,6 +724,7 @@ pub fn translate_without(
         choice: &choice,
         symbol,
         base,
+        strike,
     };
     let mut translated = component::translate(native, &scope, &intake.owners)?;
     let template = &choice.template;

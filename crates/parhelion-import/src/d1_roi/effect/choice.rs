@@ -28,28 +28,78 @@ pub(super) fn choose(
     Ok(Choice { template, borrowed })
 }
 
+/// Template `tag`, which must hold every source family and may add only an effect context, which
+/// no connection names and is left out, as [`listed`] allows.
+pub(super) fn forced(native: &mut Reader, tag: u32, families: &BTreeSet<Family>) -> Result<Choice> {
+    let template = Template::read(native, tag)?;
+    let provided = template.owners.keys().copied().collect::<BTreeSet<_>>();
+    ensure!(
+        provided.is_superset(families)
+            && provided
+                .difference(families)
+                .all(|family| *family == Family::Context),
+        "Native template {tag:08X} does not hold the source owner families"
+    );
+    Ok(Choice {
+        template,
+        borrowed: Borrowed::new(),
+    })
+}
+
 /// An exact family match wins. Otherwise a template may add only a channel bank and a receiver,
 /// whose rows then have no source counterpart and are left out with them, as Rise of Iron machine
 /// gun spawn `80A6A704`, with effect context, sequence and category owners only, takes
-/// `80B80F16`. The first such superset is kept while the exact search continues.
+/// `80B80F16`. The first such superset is kept while the exact search continues. Failing that, a
+/// template may also add an effect context that no connection names, which is left out the same
+/// way, since a translated graph holds only owners with a source counterpart: Rise of Iron sword
+/// strikes `80A88E3A` and `80A88E3B` have a network, receiver, sequence, category and channel bank,
+/// which no stock graph has without an effect context.
 fn listed(native: &mut Reader, families: &BTreeSet<Family>) -> Result<Option<Template>> {
     let mut superset = None;
+    let mut with_context = None;
     for &candidate in &TEMPLATES {
         let template = Template::read(native, candidate)?;
         let provided = template.owners.keys().copied().collect::<BTreeSet<_>>();
         if provided == *families {
             return Ok(Some(template));
         }
+        if !provided.is_superset(families) {
+            continue;
+        }
+        let extra = provided.difference(families).copied().collect::<Vec<_>>();
         if superset.is_none()
-            && provided.is_superset(families)
-            && provided
-                .difference(families)
+            && extra
+                .iter()
                 .all(|family| matches!(family, Family::Channel | Family::Receiver))
         {
             superset = Some(template);
+        } else if with_context.is_none()
+            && extra.iter().all(|family| {
+                matches!(family, Family::Channel | Family::Receiver | Family::Context)
+            })
+            && unlinked(&template, Family::Context)
+        {
+            with_context = Some(template);
         }
     }
-    Ok(superset)
+    Ok(superset.or(with_context))
+}
+
+/// Whether no connection of the template names its owner of `family`.
+fn unlinked(template: &Template, family: Family) -> bool {
+    let Some(&(ordinal, _, _)) = template.owners.get(&family) else {
+        return true;
+    };
+    template
+        .links
+        .connections
+        .iter()
+        .chain(&template.links.named_connections)
+        .all(|connection| {
+            [&connection.consumer, &connection.provider]
+                .iter()
+                .all(|endpoint| endpoint.selector != ordinal as u64)
+        })
 }
 
 /// Failing both, a fallback template may lack families whose source owner is a shared framework
@@ -93,7 +143,9 @@ fn fallback(
             break;
         }
     }
-    found.context("No native effect template has the source graph's owner families")
+    found.with_context(|| {
+        format!("No native effect template has the source graph's owner families {families:?}")
+    })
 }
 
 /// Each missing family's stock owner from the first listed template or lender graph that names

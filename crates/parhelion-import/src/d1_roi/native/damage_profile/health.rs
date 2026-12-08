@@ -52,8 +52,11 @@ pub(super) fn translate(
             patches,
         }],
         cues: BTreeSet::new(),
+        graphs: Vec::new(),
         unqualified: [0, 0],
         absent: Vec::new(),
         silent: Vec::new(),
+        reactions: None,
+        sword: None,
     })
 }

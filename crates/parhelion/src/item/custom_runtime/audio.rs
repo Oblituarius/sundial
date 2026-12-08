@@ -510,11 +510,14 @@ fn insert_events(group: &mut Vec<u8>, added: &[&Value]) -> AuthoringResult<()> {
             // A native placeholder whose sound rows name no sound (`FFFFFFFF`, no event path)
             // plays nothing, so the importer reads it as absent. Shadowkeep's Murmur donor group
             // `80BBAA76` declares ready part `54CA11B1` that way. The added row replaces it.
+            // The importer also adds an event whose native sounds have no media of their own,
+            // and marks it as replacing the native one (`replaces_native`), as LDR 5001's sniper
+            // ready part `54CA11B1` replaces stock group `80BC03C7`'s.
             let (_, _, count, header) = entries[index];
             let silent = (0..count as usize).all(|row| {
                 word(group, header + 16 + row * 0x28 + 0x18).is_ok_and(|tag| tag == u32::MAX)
             });
-            if !silent {
+            if !silent && event["replaces_native"] != true {
                 return Err(invalid(format!(
                     "Imported audio group already has added event 0x{hash:08X}"
                 )));
@@ -1337,6 +1340,24 @@ mod tests {
         let playing = serde_json::json!({"hash":"00000010","added":true,"template_event":"00000030",
             "native_sounds":[{"tag":"0000AAAA"}]});
         assert!(insert_events(&mut group, &[&playing]).is_err());
+    }
+
+    #[test]
+    fn added_event_marked_as_replacing_its_native_event_replaces_it() {
+        let mut group = synthetic_group();
+        // Event 0x30 has a sound row the importer found without media, like stock sniper group
+        // `80BC03C7`'s `54CA11B1`.
+        let added = serde_json::json!({"hash":"00000030","added":true,"template_event":"00000010",
+            "native_sounds":[{"tag":"0000AAAA"}],"replaces_native":true});
+        insert_events(&mut group, &[&added]).unwrap();
+        let hashes = array(&group, 8, 0x18, 0x8080_902F)
+            .unwrap()
+            .into_iter()
+            .map(|row| word(&group, row).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(hashes, [0x10, 0x30]);
+        assert!(sound_row(&group, 0x30, 0xAAAA).is_ok());
+        assert!(sound_row(&group, 0x30, 0xCCCC).is_err());
     }
 
     #[test]

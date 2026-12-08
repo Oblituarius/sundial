@@ -42,7 +42,10 @@ const ENVELOPES: [u32; 3] = [0x8152BB5D, 0x80EFAEAE, 0x80F2E9FF];
 /// Stock resources of each translated resource class, used as package templates. Feedback member
 /// `80C70634` has the layout of the Explosive Rounds member it templates. Grouped presentation
 /// table `80BF9D65` belongs to `80BC57DB`, Bungie's port of the Incendiary explosion sequence.
-const TEMPLATES: [(u32, u32); 7] = [
+/// A private cone query shape takes the stock cone packfile (`sequence::cone`), and a private light
+/// the stock light it copies (`sequence::light`), a private decal copy the sword scorch
+/// (`sequence::decal`) and a private quad a solar grenade's render quad (`sequence::quad`).
+const TEMPLATES: [(u32, u32); 11] = [
     (0x80809C36, 0x8152BB69),
     (0x80803EB0, 0x80C23C06),
     (0x80803E94, 0x80C23A42),
@@ -50,6 +53,22 @@ const TEMPLATES: [(u32, u32); 7] = [
     (0x80803EAA, 0x80C23C08),
     (0x80803E99, 0x80C70634),
     (0x80808BCD, 0x80BF9D65),
+    (
+        crate::d1_roi::sequence::cone::CLASS,
+        crate::d1_roi::sequence::cone::TEMPLATE,
+    ),
+    (
+        crate::d1_roi::sequence::light::CLASS,
+        crate::d1_roi::sequence::light::TEMPLATE,
+    ),
+    (
+        crate::d1_roi::sequence::quad::CLASS,
+        crate::d1_roi::sequence::quad::TEMPLATE,
+    ),
+    (
+        crate::d1_roi::sequence::overlay::CLASS,
+        crate::d1_roi::sequence::overlay::SWORD_OVERLAY,
+    ),
 ];
 
 pub(crate) struct Group {
@@ -67,8 +86,19 @@ fn omitted() -> BTreeSet<(u32, u32)> {
     let mut kinds = effect::OMITTED
         .into_iter()
         .filter(|kind| !matches!(kind, (0x808003BB, 10) | (0x808028A6, 26) | (0x80802402, 24)))
+        // PS4 light events play Shadowkeep's light (`sequence::light`).
+        .filter(|kind| !(crate::d1_roi::platform::ps4() && *kind == (0x80801A6D, 30)))
+        // PS4 decal events place Shadowkeep's port of the decal (`sequence::decal`).
+        .filter(|kind| !(crate::d1_roi::platform::ps4() && *kind == (0x8080052F, 20)))
+        // PS4 camera shakes play Shadowkeep's strike feedback (`sequence::shake`).
+        .filter(|kind| !(crate::d1_roi::platform::ps4() && *kind == (0x80801B64, 36)))
+        // PS4 shader overlays play Shadowkeep's port of the overlay (`sequence::overlay`).
+        .filter(|kind| !(crate::d1_roi::platform::ps4() && *kind == (0x808007A2, 1)))
         .collect::<BTreeSet<_>>();
-    kinds.insert((0x80801AA2, 31));
+    // PS4 quads draw private copies with their own materials (`sequence::quad`).
+    if !crate::d1_roi::platform::ps4() {
+        kinds.insert((0x80801AA2, 31));
+    }
     kinds.insert((0x80801EF1, 3));
     kinds
 }
@@ -124,7 +154,12 @@ fn created(source: &Source, root: u32, omitted: &BTreeSet<(u32, u32)>) -> Result
         order.push(tag);
         for sequence in effect::sequences(source, tag)? {
             let plan = Plan::read_omitting(source, &source.read(sequence)?, omitted)?;
-            for graph in plan.graphs() {
+            // An area profile's attacker responses name graphs too.
+            let mut graphs = plan.graphs();
+            for profile in plan.profiles() {
+                graphs.extend(damage_profile::graphs(source, profile)?);
+            }
+            for graph in graphs {
                 if ported(graph).is_none() {
                     stack.push((graph, depth + 1));
                 }
@@ -176,17 +211,26 @@ fn named(
         words: Vec::new(),
     };
     for tag in profiles {
-        let translated = damage_profile::translate(source, native, tag, prefix)?;
+        let mut translated = damage_profile::translate(source, native, tag, prefix)?;
+        bind_profile_graphs(&mut translated, |graph| {
+            graphs.insert(graph);
+            Ok(symbol(prefix, root, graph))
+        })?;
         named
             .resources
             .profiles
             .insert(tag, translated.assets[0].symbol.clone());
+        if translated.sword.is_some() {
+            named.resources.weapon_scaled.insert(tag);
+        }
         named.cues.extend(translated.cues);
         named
             .words
             .push(json!({"profile":tag,"source_90":translated.unqualified[0],
             "source_A8":translated.unqualified[1],"absent_categories":translated.absent,
-            "silent_cues":translated.silent}));
+            "silent_cues":translated.silent,
+            "default_reaction_table_for":translated.reactions.map(|t| format!("{t:08X}")),
+            "sword_source_amounts":translated.sword}));
         for asset in translated.assets {
             named.assets.entry(asset.symbol.clone()).or_insert(asset);
         }
@@ -225,7 +269,8 @@ struct Translated {
 }
 
 /// `detached` names the root graph's modifier bank that the attaching action carries as a
-/// separate attachment.
+/// separate attachment. With `strike`, the root graph is a sword strike
+/// ([`effect::STRIKE_TEMPLATE`]).
 fn translate(
     source: &Source,
     native: &mut Reader,
@@ -233,6 +278,7 @@ fn translate(
     graphs: &[u32],
     prefix: &str,
     detached: Option<u32>,
+    strike: bool,
 ) -> Result<Translated> {
     let envelopes = ENVELOPES
         .iter()
@@ -256,14 +302,16 @@ fn translate(
             &name,
             base,
             detached.filter(|_| index == 0),
+            strike && index == 0,
         )
         .with_context(|| format!("Attached graph {tag:08X}"))?;
-        // Retained stock owners keep their tags. Temporary identities must be unused.
+        // Retained and kept stock owners keep their tags (`80..` and `81..`, such as a sword
+        // action's channel owner `81533C88`). Temporary identities (`base`) must be unused.
         ensure!(
             graph
                 .components
                 .iter()
-                .all(|&id| id >> 24 == 0x80 || native.reference(id).is_err()),
+                .all(|&id| id >> 24 != base >> 24 || native.reference(id).is_err()),
             "Temporary attached identity collides with a native resource"
         );
         // A status whose HUD identity has no native row takes a private entry through the
@@ -284,7 +332,7 @@ fn translate(
 
 /// Typed assets for the whole closure and the stock template of each.
 fn assets(
-    native: &Reader,
+    native: &mut Reader,
     translated: Translated,
     named: BTreeMap<String, dependency::Asset>,
     external: &BTreeMap<String, u32>,
@@ -323,10 +371,46 @@ fn assets(
         });
     }
     let hud = native.classes(0x80803F26).into_iter().min();
-    for asset in named
+    let mut shading_assets = Vec::new();
+    for mut asset in named
         .into_values()
         .chain(translated.dependencies.into_values())
     {
+        // A light event's private light completes on the stock light here, with the packages,
+        // and shades with private copies of its technique (and of a flash's buffers).
+        if asset.class == crate::d1_roi::sequence::light::CLASS {
+            let light = crate::d1_roi::sequence::light::native_resource(native, &asset.payload)?;
+            asset.payload = light.light;
+            for (offset, shading, template) in light.shading {
+                asset.patches.push(dependency::Patch {
+                    offset,
+                    symbol: shading.symbol.clone(),
+                    class: shading.class,
+                });
+                if !templates.contains_key(&shading.symbol) {
+                    templates.insert(shading.symbol.clone(), template);
+                    shading_assets.push(shading);
+                }
+            }
+        }
+        // A sword overlay's private copy completes on the stock overlay, and draws with private
+        // copies of its techniques that read no object channel.
+        if asset.class == crate::d1_roi::sequence::overlay::CLASS {
+            let (overlay, shading) =
+                crate::d1_roi::sequence::overlay::native_resource(native, &asset.payload)?;
+            asset.payload = overlay;
+            for (offset, shading, template) in shading {
+                asset.patches.push(dependency::Patch {
+                    offset,
+                    symbol: shading.symbol.clone(),
+                    class: shading.class,
+                });
+                if !templates.contains_key(&shading.symbol) {
+                    templates.insert(shading.symbol.clone(), template);
+                    shading_assets.push(shading);
+                }
+            }
+        }
         let template = match TEMPLATES.iter().find(|(class, _)| *class == asset.class) {
             Some(&(_, template)) => template,
             None if asset.class == 0x80803F26 => {
@@ -340,6 +424,7 @@ fn assets(
         templates.insert(asset.symbol.clone(), template);
         assets.push(asset);
     }
+    assets.extend(shading_assets);
     Ok((assets, templates))
 }
 
@@ -368,10 +453,43 @@ pub(crate) fn translate_closure(
     prefix: &str,
     private_hud: bool,
 ) -> Result<Closure> {
-    translate_closure_without(source, native, root, prefix, private_hud, None)
+    translate_closure_without(
+        source,
+        native,
+        root,
+        prefix,
+        private_hud,
+        None,
+        false,
+        Sword::None,
+        None,
+    )
+}
+
+/// Whether a closure belongs to a PS4 sword's controller rows (`weapon/sword.rs`), as a heavy
+/// action entity (`+188`) or a strike entity (`+198`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sword {
+    None,
+    Action,
+    Strike,
 }
 
 /// [`translate_closure`] with the root graph's detached modifier bank left out.
+///
+/// A PS4 sword strike closure ([`Sword::Strike`]) plays no source kind-20 event
+/// (`8080052F`). Its native form, kind 23, places a screen-effect volume (`8080707E`) in the pool
+/// the map's grade volumes share (start `7FF63BCBE970`, pool `7FF63CAA5B10`; map volumes
+/// `7FF63BCBFF40`, pool `7FF63CAA5BB0`), which acts while the camera is inside its extents. The
+/// sword heavies' sub-graph places it on the attacker, so the camera was always inside it and
+/// the screen flashed white; with its extents live-set near zero the flash went and every other
+/// effect, distortion included, stayed (Dark-Drinker, Raze-Lighter, Young Wolf's Howl,
+/// 2026-12-02). A sword's heavy action closure ([`Sword::Action`]) plays its kind-20 events as
+/// Shadowkeep's sword overlay instead ([`crate::d1_roi::sequence::overlay::SwordAction`]): the
+/// element shader reaches the player only from the action slot, and the source action, kept for
+/// its own particles and sounds, has no overlay of its own. With `element`, its mode 7 flashes
+/// take that element ([`crate::d1_roi::sequence::light::FlashElement`]).
+#[allow(clippy::too_many_arguments)]
 fn translate_closure_without(
     source: &Source,
     native: &mut Reader,
@@ -379,8 +497,25 @@ fn translate_closure_without(
     prefix: &str,
     private_hud: bool,
     detached: Option<u32>,
+    strike: bool,
+    sword: Sword,
+    element: Option<u32>,
 ) -> Result<Closure> {
-    let omitted = omitted();
+    use crate::d1_roi::sequence::overlay::{SWORD_OVERLAY, SwordAction};
+    let _flash = crate::d1_roi::sequence::light::FlashElement::set(element);
+    let _indexed = crate::d1_roi::sequence::particle::Indexed::set(sword != Sword::None);
+    let _overlay = SwordAction::set(if sword == Sword::Action {
+        Some((
+            SWORD_OVERLAY,
+            element.context("A sword's heavy action closure needs the sword's element")?,
+        ))
+    } else {
+        None
+    });
+    let mut omitted = omitted();
+    if sword == Sword::Strike {
+        omitted.insert((0x8080052F, 20));
+    }
     let graphs = created(source, root, &omitted)?;
     let groups = graphs
         .iter()
@@ -391,7 +526,7 @@ fn translate_closure_without(
     let named = named(source, native, &shared, prefix, &graphs)?;
     shared.set_resources(named.resources);
     let words = named.words;
-    let translated = translate(source, native, &shared, &graphs, prefix, detached)?;
+    let translated = translate(source, native, &shared, &graphs, prefix, detached, strike)?;
 
     // One cue closure covers the sequences' sound events and the profiles' audio responses.
     let cues = shared
@@ -404,6 +539,12 @@ fn translate_closure_without(
         .iter()
         .map(|system| (system.clone(), 0x80806E28))
         .chain(
+            shared
+                .quad_materials
+                .iter()
+                .map(|material| (material.clone(), 0x808071E8)),
+        )
+        .chain(
             cues.iter()
                 .map(|&cue| (graph_audio::cue_symbol(cue), 0x80809802)),
         )
@@ -414,10 +555,17 @@ fn translate_closure_without(
     let root_symbol = symbol(prefix, root, root);
     let closure =
         dependency::validate_external(&assets, std::slice::from_ref(&root_symbol), &external)?;
+    // Particle systems and quad materials are resource nodes; private light shading (techniques, buffers) are assets.
+    let owned = assets
+        .iter()
+        .map(|asset| asset.symbol.as_str())
+        .collect::<BTreeSet<_>>();
     let referenced = assets
         .iter()
         .flat_map(|asset| &asset.patches)
-        .filter(|patch| patch.class == 0x80806E28)
+        .filter(|patch| {
+            matches!(patch.class, 0x80806E28 | 0x808071E8) && !owned.contains(patch.symbol.as_str())
+        })
         .map(|patch| patch.symbol.as_str())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -430,6 +578,7 @@ fn translate_closure_without(
     let provenance = json!({
         "source":"d1_roi","root_graph":root,"native_template":TEMPLATE,
         "graphs":evidence,"shared_resources":shared.evidence,"closure":closure,
+        "sword":format!("{sword:?}"),"flash_element":element,
         "profile_words_without_roles":words,
         "gameplay_verified":false,
         "limits":["Shared network, effect context and category owners keep the stock Shadowkeep owners of the same role.",
@@ -450,16 +599,21 @@ fn translate_closure_without(
 /// Translate the attached graph and its whole resource closure, then save it as an imported
 /// attachment group under `folder`. Choices of one import that attach the same source graph
 /// share its prepared group. `detached` is the root's modifier bank the caller attaches
-/// separately, which [`effect::detachable_modifier`] decides from the graph alone.
-pub(super) fn prepare(
+/// separately, which [`effect::detachable_modifier`] decides from the graph alone. Rise of Iron
+/// sword action entities take this form too (`weapon/sword.rs`), a strike entity with `strike`
+/// ([`effect::STRIKE_TEMPLATE`]), each with `sword` (see [`translate_closure_without`]).
+pub(crate) fn prepare(
     source: &Source,
     native: &mut Reader,
     root: u32,
     folder: &Path,
     detached: Option<u32>,
+    strike: bool,
+    sword: Sword,
+    element: Option<u32>,
 ) -> Result<Group> {
     let prefix = format!("d1-closure-{root:08X}");
-    let directory = group_folder(folder, root, &prefix);
+    let directory = group_folder(folder, root, &prefix, sword, element);
     if directory.join("asset-graph.json").is_file() {
         let directory = directory.canonicalize()?;
         return Ok(Group {
@@ -468,7 +622,9 @@ pub(super) fn prepare(
             symbol: symbol(&prefix, root, root),
         });
     }
-    let closure = translate_closure_without(source, native, root, &prefix, true, detached)?;
+    let closure = translate_closure_without(
+        source, native, root, &prefix, true, detached, strike, sword, element,
+    )?;
     let audio = if closure.cues.is_empty() {
         None
     } else {
@@ -492,6 +648,30 @@ pub(super) fn prepare(
 /// and save it as an imported group whose root is the private profile. The area profile
 /// translator writes it, since direct and area profiles share the source class `80AAC28B` and the
 /// native class `80804B02`. Choices of one import naming the same profile share its group.
+/// Bind an area profile's attacker response graphs: a ported graph by its stock tag, any other by
+/// the symbol `private` gives it.
+fn bind_profile_graphs(
+    translated: &mut damage_profile::Translated,
+    mut private: impl FnMut(u32) -> Result<String>,
+) -> Result<()> {
+    let root = translated
+        .assets
+        .first_mut()
+        .context("Translated profile has no root")?;
+    for &(offset, graph) in &translated.graphs {
+        if let Some(stock) = ported(graph) {
+            put(&mut root.payload.0, offset, &stock.to_le_bytes())?;
+        } else {
+            root.patches.push(dependency::Patch {
+                offset,
+                symbol: private(graph)?,
+                class: 0x80809C0F,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_profile(
     source: &Source,
     native: &mut Reader,
@@ -499,8 +679,12 @@ pub(super) fn prepare_profile(
     folder: &Path,
 ) -> Result<Group> {
     let prefix = format!("d1-profile-{tag:08X}");
-    let directory = group_folder(folder, tag, &prefix);
-    let translated = damage_profile::translate(source, native, tag, &prefix)?;
+    let directory = group_folder(folder, tag, &prefix, Sword::None, None);
+    let mut translated = damage_profile::translate(source, native, tag, &prefix)?;
+    // A profile prepared alone has no closure to translate a graph with.
+    bind_profile_graphs(&mut translated, |graph| {
+        anyhow::bail!("Source area profile attacker response graph {graph:08X} needs a closure")
+    })?;
     let root = translated
         .assets
         .first()
@@ -550,6 +734,8 @@ pub(super) fn prepare_profile(
                 "native_template":damage_profile::TEMPLATE,"closure":closure,
                 "profile_words_without_roles":[translated.unqualified[0], translated.unqualified[1]],
                 "absent_categories":translated.absent,"silent_cues":translated.silent,
+                "default_reaction_table_for":translated.reactions.map(|t| format!("{t:08X}")),
+                "sword_source_amounts":translated.sword,
                 "gameplay_verified":false}),
             root,
             hud: &[],
@@ -575,13 +761,62 @@ struct Contents<'a> {
 /// reuses, so the graph converts once and the build sees one group. The library keeps it while a
 /// recipe names it. Outside the layout, as in a test's folder, it is `attachments/<prefix>` in the
 /// item's own conversion.
-fn group_folder(folder: &Path, tag: u32, prefix: &str) -> PathBuf {
+/// A prepared group's folder. Items share it through the importer folder by root tag and
+/// revision; a sword's closure translates some source events another way (`sword`) and lights its
+/// flashes in the sword's element (`element`), so it keeps a folder of its own per element.
+fn group_folder(
+    folder: &Path,
+    tag: u32,
+    prefix: &str,
+    sword: Sword,
+    element: Option<u32>,
+) -> PathBuf {
+    let sword = match sword {
+        Sword::None => String::new(),
+        // The overlay it plays names the folder: a closure prepared with another overlay is
+        // another translation. Its copy takes the element (`element-overlay`).
+        Sword::Action => format!(
+            "-sword-action-element-overlay-{:08X}",
+            crate::d1_roi::sequence::overlay::SWORD_OVERLAY
+        ),
+        Sword::Strike => "-sword-strike".to_owned(),
+    };
+    // Sword closures play particle events that name their system by index
+    // (`sequence::particle::Indexed`) and table events that probe straight down when the source
+    // names no locator (`sequence::table`), and quads placed by the decal set transform
+    // (`expression::quad`), the strike quad drawn as the stock crack (`sequence::particle::
+    // StockParticle`), Shadowkeep's external value indices (`particle::program`) and the stock
+    // particle playback state (`sequence::particle`), so folders made before that are another
+    // translation.
+    let sword = if sword.is_empty() {
+        sword
+    } else {
+        format!("{sword}-indexed-probe-quad-crack-external-playback")
+    };
+    let variant = match element {
+        None => sword.to_owned(),
+        Some(element) => format!("{sword}-element-{element}"),
+    };
+    // A PlayStation 4 closure's particle programs place their corners from the vertex index
+    // and write the low-resolution layer coverage (`gcn::lift`), and its low-resolution
+    // particle techniques carry Shadowkeep's flag (`particle::material`). Folders made before
+    // that hold particles drawn with no area, so they are another translation. Its pixel
+    // programs keep a killed lane computing for its quad (`gcn::lift` `mask_scc`), and its
+    // quads draw as the source draws them (`sequence::particle::STOCK_QUADS`) (`-quads`). Its
+    // lights shade in their source colour, intensity, curve and range (`sequence::light::
+    // Colour`) (`-lights`).
+    let variant = if crate::d1_roi::platform::ps4() {
+        format!("-corners-quads-lights{variant}")
+    } else {
+        variant
+    };
     crate::graph::importer_folder(folder, "d1_roi").map_or_else(
         || folder.join("attachments").join(prefix),
         |importer| {
-            importer
-                .join(format!("{tag:08X}"))
-                .join(format!("perk-{}", crate::graph::CONVERTER_REVISION))
+            importer.join(format!("{tag:08X}")).join(format!(
+                "perk-{}{variant}",
+                crate::graph::CONVERTER_REVISION
+            ))
         },
     )
 }

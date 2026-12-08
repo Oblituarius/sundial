@@ -145,6 +145,24 @@ impl Program {
     }
 }
 
+/// Opcode `46` pushes one of the owning runtime's indexed external values (`d2_mot::particles`:
+/// "indexed values from the external runtime at context +0x28"). Shadowkeep's list grew past
+/// Rise of Iron's, so the index of the pair every emitter stores first moved. Rise of Iron writes
+/// `46 4D` to register bank 4 slot 0 and `46 4C` to slot 1 (912 of 12,597 PS4 emitters, always
+/// together, then copied into the workspace bank 5); Shadowkeep writes `46 53` to bank 5 slot 0 and
+/// `46 52` to slot 1 (1,475 of the stock emitters, always together), and no stock emitter reads
+/// 4C or 4D (`techdump skemitters --dump`, 2026-12-05). Young Wolf's Howl's full-energy fire balls
+/// (80A891C8, 80A891B9) read the unshifted pair and drew nothing, not even with a solid-colour
+/// pixel program. The rarer source indices 45 (48 emitters), 59 and 61 have no witness yet and
+/// stay as written.
+fn external_index(source: u8) -> u8 {
+    match source {
+        0x4C => 0x52,
+        0x4D => 0x53,
+        other => other,
+    }
+}
+
 fn lower(source: &[u8], defaults: usize, constants: usize) -> Result<Vec<u8>> {
     let mut result = Vec::with_capacity(source.len());
     let mut cursor = 0;
@@ -202,7 +220,10 @@ fn lower(source: &[u8], defaults: usize, constants: usize) -> Result<Vec<u8>> {
             0x42 => 0x3F,
             other => other,
         });
-        result.extend_from_slice(&instruction[1..]);
+        match opcode {
+            0x46 if crate::d1_roi::platform::ps4() => result.push(external_index(instruction[1])),
+            _ => result.extend_from_slice(&instruction[1..]),
+        }
         cursor += width;
     }
     Ok(result)

@@ -30,7 +30,7 @@ mod payload;
 mod private_perk;
 mod residency;
 mod swaps;
-mod sword_profiles;
+pub(in crate::item) mod sword_profiles;
 #[cfg(test)]
 mod tests;
 pub(super) use banks::{attached_glyph_patches, bank_glyph_patches, bank_value_patches};

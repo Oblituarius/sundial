@@ -142,6 +142,43 @@ pub fn item_tag(r: &mut Reader, hash: u32) -> Result<u32> {
     Ok(matches[0])
 }
 
+/// The hash of the installed item `hash`'s initial intrinsic plug (its first socket of type 176),
+/// such as a sword's frame, or `None` when it has no such socket or plug.
+pub fn intrinsic_plug(r: &mut Reader, hash: u32) -> Result<Option<u32>> {
+    let tag = r
+        .manager
+        .lookup
+        .named_tags
+        .iter()
+        .find(|t| t.name == "investment_globals")
+        .context("native globals")?
+        .hash
+        .0;
+    let globals = r.tag(tag, None)?;
+    let root = r.tag(globals.u32(16)?, Some(0x80807D84))?;
+    let items = r.tag(root.u32(8 + 48 * 16)?, None)?;
+    let rows = items.array(8, 24, Some(0x80807BE8))?;
+    let tag = item_tag(r, hash)?;
+    let item = r.tag(tag, Some(0x80807BEA))?;
+    if item.u64(0x68)? == 0 {
+        return Ok(None);
+    }
+    for row in item.array(item.pointer(0x68)?, 0x50, Some(0x808077C4))? {
+        if item.u16(row)? != 176 {
+            continue;
+        }
+        let initial = item.u16(row + 2)?;
+        if initial == u16::MAX {
+            return Ok(None);
+        }
+        let row = *rows
+            .get(usize::from(initial))
+            .context("native intrinsic plug")?;
+        return Ok(Some(items.u32(row)?));
+    }
+    Ok(None)
+}
+
 /// The installed item's sockets: each one's type, the plugs its plug sets and its own entries
 /// offer, and the curated fallback a randomized socket falls back to. The report is also written
 /// to `native-sockets.json` in the reader's output.

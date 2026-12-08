@@ -15,6 +15,9 @@ pub(super) struct Scope<'a> {
     pub(super) symbol: &'a str,
     /// The first temporary identity. Each owner takes `base` plus its source ordinal.
     pub(super) base: u32,
+    /// Whether the graph is a sword strike in the native strike shape, whose sequences scale
+    /// sword profile damage by the weapon's (see [`super::WEAPON_DAMAGE`]).
+    pub(super) strike: bool,
 }
 
 /// Source input definition to native definition, per translated sequence ordinal.
@@ -81,6 +84,29 @@ pub(super) fn translate(
         }
         let component = translated.private(native, scope, item, family, &counterpart)?;
         translated.components.push(component);
+    }
+    // Kept template owners follow the source owners with their stock tags. A stock tag cannot
+    // take a replicated graph's private allocation row. Their ordinals follow every source one.
+    let template = &scope.choice.template;
+    ensure!(
+        template.kept.is_empty() || template.graph.u32(0x88)? == u32::MAX,
+        "Native template {:08X} keeps a stock owner in a replicated graph",
+        template.tag
+    );
+    for (index, (ordinal, tag, payload)) in template.kept.iter().enumerate() {
+        translated.components.push(Component {
+            id: *tag,
+            ordinal: owners.len() + index,
+            family: Family::Kept,
+            symbol: String::new(),
+            template_tag: *tag,
+            template: payload.clone(),
+            entity: template.graph.clone(),
+            payload: payload.clone(),
+            patches: Vec::new(),
+            allocation: None,
+            evidence: json!({"kept_template_owner":tag,"template_ordinal":ordinal}),
+        });
     }
     ensure!(
         translated.status.is_some() || !scope.choice.template.owners.contains_key(&Family::Status),
@@ -309,6 +335,7 @@ impl Translated {
             Family::Context | Family::Category | Family::Invisibility => {
                 anyhow::bail!("Framework owners are retained before translation")
             }
+            Family::Kept => anyhow::bail!("Kept template owners have no source owner"),
         }
         allocate(native, &mut component)?;
         Ok(component)
@@ -371,7 +398,22 @@ impl Translated {
         counterpart: &Native,
     ) -> Result<()> {
         let native_owner = counterpart.owner;
-        let (sequence, bindings) = scope.shared.bindings(owner)?;
+        let (sequence, mut bindings) = scope.shared.bindings(owner)?;
+        if scope.strike {
+            let profiles = sequence
+                .plan()
+                .profiles()
+                .intersection(scope.shared.weapon_scaled())
+                .copied()
+                .collect::<BTreeSet<_>>();
+            if !profiles.is_empty() {
+                bindings.scale = Some(crate::d1_roi::sequence::Scale {
+                    name: super::WEAPON_DAMAGE,
+                    index: u32::try_from(sequence.inputs().len())?,
+                    profiles,
+                });
+            }
+        }
         let allocation_tag = native_owner.u32(0x44)?;
         let allocation = (*native.tag(allocation_tag, Some(0x80809BBB))?).clone();
         let input_envelope = if has_inputs(native_owner) {
@@ -393,6 +435,13 @@ impl Translated {
             &mut self.dependencies,
             std::mem::take(&mut written.prepared.dependencies),
         )?;
+        for cone in sequence.plan().cones() {
+            let template = native.tag(crate::d1_roi::sequence::cone::TEMPLATE, None)?;
+            merge(
+                &mut self.dependencies,
+                vec![crate::d1_roi::sequence::cone::asset(&template, cone)?],
+            )?;
+        }
         let definitions = sequence.definitions()?;
         ensure!(
             definitions.len() == written.inputs.len(),
@@ -406,6 +455,16 @@ impl Translated {
                 .collect(),
         );
         component.evidence = sequence.evidence();
+        if !written.native_inputs.is_empty()
+            && let Some(evidence) = component.evidence.as_object_mut()
+        {
+            evidence.insert(
+                "native_inputs".into(),
+                json!(written.native_inputs.iter().map(|(name, definition)|
+                    json!({"name":format!("{name:08X}"),"definition":definition}))
+                    .collect::<Vec<_>>()),
+            );
+        }
         component.payload = written.owner;
         component.patches = written.patches;
         component.allocation = Some((allocation_tag, written.allocation));
@@ -511,7 +570,8 @@ fn modifier(
 }
 
 /// A bank whose declaration roles differ from the template bank's takes a stock bank of its
-/// shape, as a modifier bank takes a standalone bank.
+/// shape, as a modifier bank takes a standalone bank. Failing an exact shape, a bank that also
+/// exports other declarations takes the source's exports only, the template's first.
 fn channel(
     native: &mut Reader,
     component: &mut Component,
@@ -519,14 +579,24 @@ fn channel(
     native_owner: &Payload,
 ) -> Result<()> {
     let wanted = owner::shape(payload, true)?;
-    if owner::shape(native_owner, false)? != wanted {
-        replace(
+    let template = owner::shape(native_owner, false)?;
+    if template != wanted {
+        let exact = replace(
             native,
             component,
             &BANKS,
             |candidate| Ok(owner::shape(candidate, false)? == wanted),
-            "No stock channel bank has the source bank's declaration roles",
-        )?;
+            "",
+        );
+        if exact.is_err() && !template.takes(&wanted) {
+            replace(
+                native,
+                component,
+                &BANKS,
+                |candidate| Ok(owner::shape(candidate, false)?.takes(&wanted)),
+                format!("No stock channel bank has the source bank's declaration roles {wanted:?}"),
+            )?;
+        }
     }
     let template_tag = component.template_tag;
     retarget(&mut component.payload, template_tag, component.id)?;
@@ -588,7 +658,7 @@ fn replace(
     component: &mut Component,
     stock: &[(u32, u32)],
     fits: impl Fn(&Payload) -> Result<bool>,
-    missing: &'static str,
+    missing: impl std::fmt::Display + Send + Sync + 'static,
 ) -> Result<()> {
     let mut found = None;
     for &(graph, owner) in stock {

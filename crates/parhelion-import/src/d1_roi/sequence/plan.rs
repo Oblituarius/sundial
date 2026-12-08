@@ -1,8 +1,9 @@
 //! Whole event preparation has one commit boundary for topology, bodies and allocation data.
 use super::{
-    animation::Animation, camera::Camera, completion::Completion, feedback::Feedback, hud::Hud,
-    numeric::Numeric, particle::Particle, profile::Profile, query::Query, signal::Signal,
-    sound::Sound, spawn::Spawn, table::Table, *,
+    animation::Animation, camera::Camera, completion::Completion, decal::Decal, feedback::Feedback,
+    hud::Hud, light::Light, numeric::Numeric, overlay::Overlay, particle::Particle,
+    particle::StockParticle, profile::Profile, quad::Quad, query::Query, shake::Shake,
+    signal::Signal, sound::Sound, spawn::Spawn, table::Table, *,
 };
 use crate::d1_roi::{Source, dependency};
 
@@ -18,6 +19,13 @@ enum Body {
     Query(Box<Query>),
     Spawn(Spawn),
     Camera(Camera),
+    Light(Light),
+    Decal(Decal),
+    Shake(Shake),
+    Overlay(Overlay),
+    Quad(Quad),
+    /// A source quad Shadowkeep draws as a stock particle system (`particle::StockParticle`).
+    StockParticle(StockParticle),
     /// Boxed for its ten programs.
     Feedback(Box<Feedback>),
     Table(Table),
@@ -50,7 +58,21 @@ pub struct Bindings {
     pub hud_keys: Option<hud::Keys>,
     pub inputs: BTreeMap<u32, u32>,
     pub locators: BTreeMap<u8, u8>,
+    /// Private materials of quad events, by source material.
+    pub materials: BTreeMap<u32, String>,
     pub dependencies: Vec<dependency::Asset>,
+    /// A native main input after the source's that multiplies query damage, see [`Scale`].
+    pub scale: Option<Scale>,
+}
+
+/// A native-only main input, written after the source's main inputs, by which the first program
+/// of each damage action naming one of `profiles` is multiplied.
+pub struct Scale {
+    pub name: u32,
+    /// Its native input index, the count of the source's main inputs.
+    pub index: u32,
+    /// Source profile owners whose damage it scales.
+    pub profiles: BTreeSet<u32>,
 }
 
 pub struct Plan {
@@ -132,10 +154,12 @@ impl Plan {
                     (Domain::External, 0x80802573, 8) => {
                         Body::Hud(Hud::read(source, owner, event.offset)?)
                     }
-                    // A particle event that names no system has nothing to play. It keeps its
-                    // timing as a delay and is counted with the omitted events.
+                    // A particle event that names no system, directly or by index, has nothing
+                    // to play. It keeps its timing as a delay and is counted with the omitted
+                    // events.
                     (Domain::External, 0x8080037A, 0)
-                        if owner.u32(event.offset + 0x20)? == u32::MAX =>
+                        if owner.u32(event.offset + 0x20)? == u32::MAX
+                            && super::particle::indexed_system(owner, event.offset)?.is_none() =>
                     {
                         Body::Omitted(NativeEvent {
                             source_class: 0x8080037A,
@@ -154,6 +178,69 @@ impl Plan {
                     }
                     (Domain::External, 0x80802045, 18) => {
                         Body::Camera(Camera::read(source, owner, event.offset)?)
+                    }
+                    // A light the converter cannot read keeps its timing as a delay, as an
+                    // omitted kind does, so a sequence that played before still plays.
+                    // A decal without a Shadowkeep port, or with fields the converter does not
+                    // carry, keeps its timing as a delay.
+                    (Domain::External, 0x8080052F, 20) => match Overlay::sword(event.offset) {
+                        Some(overlay) => Body::Overlay(overlay),
+                        None => match Decal::read(source, owner, event.offset) {
+                            Ok(decal) => Body::Decal(decal),
+                            Err(_) => Body::Omitted(NativeEvent {
+                                source_class: 0x8080052F,
+                                source_kind: 20,
+                                class: 0x808093CB,
+                            }),
+                        },
+                    },
+                    // An overlay without a Shadowkeep counterpart keeps its timing as a delay.
+                    (Domain::External, 0x808007A2, 1) => {
+                        match Overlay::read(source, owner, event.offset) {
+                            Ok(overlay) => Body::Overlay(overlay),
+                            Err(_) => Body::Omitted(NativeEvent {
+                                source_class: 0x808007A2,
+                                source_kind: 1,
+                                class: 0x808093CB,
+                            }),
+                        }
+                    }
+                    // A shake without a Shadowkeep counterpart keeps its timing as a delay.
+                    (Domain::External, 0x80801B64, 36) => {
+                        match Shake::read(source, owner, event.offset) {
+                            Ok(shake) => Body::Shake(shake),
+                            Err(_) => Body::Omitted(NativeEvent {
+                                source_class: 0x80801B64,
+                                source_kind: 36,
+                                class: 0x808093CB,
+                            }),
+                        }
+                    }
+                    // A PS4 quad the converter cannot read keeps its timing as a delay. Xbox One
+                    // quads keep refusing their sequence, as before.
+                    (Domain::External, 0x80801AA2, 31) if crate::d1_roi::platform::ps4() => {
+                        if let Some(stock) = StockParticle::read(owner, event.offset)? {
+                            Body::StockParticle(stock)
+                        } else {
+                            match Quad::read(source, owner, event.offset) {
+                                Ok(quad) => Body::Quad(quad),
+                                Err(_) => Body::Omitted(NativeEvent {
+                                    source_class: 0x80801AA2,
+                                    source_kind: 31,
+                                    class: 0x808093CB,
+                                }),
+                            }
+                        }
+                    }
+                    (Domain::External, 0x80801A6D, 30) => {
+                        match Light::read(source, owner, event.offset) {
+                            Ok(light) => Body::Light(light),
+                            Err(_) => Body::Omitted(NativeEvent {
+                                source_class: 0x80801A6D,
+                                source_kind: 30,
+                                class: 0x808093CB,
+                            }),
+                        }
                     }
                     (Domain::External, 0x80802891, 7) => {
                         Body::Feedback(Box::new(Feedback::read(source, owner, event.offset)?))
@@ -250,6 +337,48 @@ impl Plan {
             .collect()
     }
 
+    /// Cones of query events that need a private Havok shape (`super::cone`), by start, end and
+    /// angle.
+    pub fn cones(&self) -> Vec<[f32; 3]> {
+        let mut cones = Vec::<[f32; 3]>::new();
+        for body in self.bodies.values() {
+            if let Body::Query(event) = body
+                && let Some(cone) = event.private_cone()
+                && !cones
+                    .iter()
+                    .any(|kept| kept.map(f32::to_bits) == cone.map(f32::to_bits))
+            {
+                cones.push(cone);
+            }
+        }
+        cones
+    }
+
+    /// Source materials of quad events.
+    pub fn quad_materials(&self) -> BTreeSet<u32> {
+        self.bodies
+            .values()
+            .filter_map(|body| match body {
+                Body::Quad(event) => Some(event.materials()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Source materials of quad events, each with a quad resource that draws it.
+    pub fn quad_materials_with_quads(&self) -> BTreeMap<u32, u32> {
+        let mut out = BTreeMap::new();
+        for body in self.bodies.values() {
+            if let Body::Quad(event) = body {
+                for material in event.materials() {
+                    out.entry(material).or_insert(event.resource());
+                }
+            }
+        }
+        out
+    }
+
     pub fn particles(&self) -> BTreeSet<u32> {
         self.bodies
             .values()
@@ -328,6 +457,12 @@ impl Plan {
                 Body::Query(event) => Some(event.mapping()),
                 Body::Spawn(event) => Some(event.mapping()),
                 Body::Camera(event) => Some(event.mapping()),
+                Body::Light(event) => Some(event.mapping()),
+                Body::Decal(event) => Some(event.mapping()),
+                Body::Shake(event) => Some(event.mapping()),
+                Body::Overlay(event) => Some(event.mapping()),
+                Body::Quad(event) => Some(event.mapping()),
+                Body::StockParticle(event) => Some(event.mapping()),
                 Body::Feedback(event) => Some(event.mapping()),
                 Body::Table(event) => Some(event.mapping()),
                 Body::Profile(event) => Some(event.mapping()),
@@ -344,7 +479,11 @@ impl Plan {
                 Body::Query(event) => Some(event.locator()),
                 Body::Spawn(event) => Some(event.locator()),
                 Body::Camera(event) => event.locator(),
-                Body::Table(event) => Some(event.locator()),
+                Body::Light(event) => Some(event.locator()),
+                Body::Decal(event) => Some(event.locator()),
+                Body::Quad(event) => Some(event.locator()),
+                Body::StockParticle(event) => Some(event.locator()),
+                Body::Table(event) => event.locator(),
                 _ => None,
             })
             .collect()
@@ -378,6 +517,10 @@ impl Plan {
             "Sequence particle bindings do not cover exactly the source systems"
         );
         ensure!(
+            self.quad_materials() == bindings.materials.keys().copied().collect(),
+            "Sequence material bindings do not cover exactly the source quad materials"
+        );
+        ensure!(
             self.cues() == bindings.cues.keys().copied().collect(),
             "Sequence cue bindings do not cover exactly the source resources"
         );
@@ -400,6 +543,24 @@ impl Plan {
                         dependencies.push(asset.clone());
                     }
                 }
+            }
+            if let Body::Light(event) = body
+                && !dependencies
+                    .iter()
+                    .any(|a| a.symbol == event.asset().symbol)
+            {
+                dependencies.push(event.asset().clone());
+            }
+            if let Body::Overlay(event) = body
+                && let Some(asset) = event.asset()
+                && !dependencies.iter().any(|a| a.symbol == asset.symbol)
+            {
+                dependencies.push(asset.clone());
+            }
+            if let Body::Quad(event) = body
+                && !dependencies.iter().any(|a| a.symbol == event.symbol())
+            {
+                dependencies.push(event.asset(&bindings.materials)?);
             }
             if let Body::Hud(event) = body
                 && converted.insert(event.resource())
@@ -453,15 +614,25 @@ impl Plan {
         );
         roots.extend(self.bodies.values().filter_map(|body| match body {
             Body::Table(event) => Some(event.symbol()),
+            Body::Light(event) => Some(event.asset().symbol.clone()),
+            Body::Quad(event) => Some(event.symbol()),
+            Body::Overlay(event) => event.asset().map(|asset| asset.symbol.clone()),
             _ => None,
         }));
         roots.sort();
         roots.dedup();
-        // Presentation tables name cues and graphs, whose closures their callers validate.
+        // Presentation tables name cues and graphs, and quads materials, whose closures their
+        // callers validate.
         let external = bindings
             .cues
             .values()
             .map(|symbol| (symbol.clone(), 0x80809802))
+            .chain(
+                bindings
+                    .materials
+                    .values()
+                    .map(|symbol| (symbol.clone(), 0x808071E8)),
+            )
             .chain(
                 bindings
                     .graphs
@@ -548,6 +719,16 @@ impl Plan {
                 Body::Camera(event) => {
                     resources.extend(event.write(&mut output, to, &bindings.locators)?)
                 }
+                Body::Light(event) => {
+                    resources.push(event.write(&mut output, to, &bindings.locators)?)
+                }
+                Body::Decal(event) => event.write(&mut output, to, &bindings.locators)?,
+                Body::Quad(event) => {
+                    resources.push(event.write(&mut output, to, &bindings.locators)?)
+                }
+                Body::StockParticle(event) => event.write(&mut output, to, &bindings.locators)?,
+                Body::Shake(event) => event.write(&mut output, to)?,
+                Body::Overlay(event) => resources.extend(event.write(&mut output, to)?),
                 Body::Feedback(event) => resources.extend(event.write(
                     &mut output,
                     to,
@@ -585,14 +766,20 @@ impl Plan {
                     &bindings.particles[&event.system()],
                     &bindings.locators,
                 )?),
-                Body::Query(event) => resources.extend(event.write(
-                    &mut output,
-                    to,
-                    &bindings.profiles,
-                    (&bindings.graphs, &bindings.stock_graphs),
-                    event.feedback().map(|tag| bindings.feedback[&tag].as_str()),
-                    (&bindings.locators, &bindings.inputs),
-                )?),
+                Body::Query(event) => resources.extend(
+                    event.write(
+                        &mut output,
+                        to,
+                        &bindings.profiles,
+                        (&bindings.graphs, &bindings.stock_graphs),
+                        event.feedback().map(|tag| bindings.feedback[&tag].as_str()),
+                        (&bindings.locators, &bindings.inputs),
+                        bindings
+                            .scale
+                            .as_ref()
+                            .map(|scale| (scale.index, &scale.profiles)),
+                    )?,
+                ),
                 Body::Spawn(event) => match bindings.stock_graphs.get(&event.graph()) {
                     Some(&graph) => {
                         event.write_stock(&mut output, to, graph, &bindings.locators)?

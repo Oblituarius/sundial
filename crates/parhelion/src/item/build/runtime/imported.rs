@@ -21,6 +21,8 @@ pub(super) struct Runtime {
     timing: Option<crate::weapon::input::timing::Timing>,
     projectile: Option<crate::weapon::behavior::imported::Prepared>,
     channels: Option<crate::item::custom_runtime::channels::WeaponChannels>,
+    /// Rise of Iron sword action values on the donor's sword controller rows.
+    sword_rows: Option<crate::item::custom_runtime::sword_profiles::RowPatches>,
 }
 
 impl Runtime {
@@ -40,6 +42,7 @@ impl Runtime {
             || self.timing.is_some()
             || self.projectile.is_some()
             || self.channels.is_some()
+            || self.sword_rows.is_some()
     }
 
     /// Reads each part from `donor`'s imported graph, all empty for a weapon without one.
@@ -63,6 +66,7 @@ impl Runtime {
             timing: None,
             projectile: None,
             channels: None,
+            sword_rows: None,
         };
         let mut directories = BTreeSet::new();
         if let Some(reference) = donor.weapon.overrides.imported_graph.as_ref() {
@@ -88,9 +92,25 @@ impl Runtime {
                 timing: crate::weapon::input::timing::imported(graph.value())?,
                 projectile: crate::weapon::behavior::imported::load(graph.value())?,
                 channels: crate::item::custom_runtime::channels::load(graph)?,
+                sword_rows: crate::item::custom_runtime::sword_profiles::RowPatches::load(
+                    graph.value(),
+                )?,
             };
             if let Some(audio) = loaded.audio.as_mut() {
                 audio.set_item(donor.weapon.identity.item_hash);
+            }
+            // Rise of Iron sword action entities are prepared effect groups, allocated with the
+            // graph's particles so the row fields can name their roots.
+            if let Some(rows) = &loaded.sword_rows {
+                for (directory, fingerprint, symbol) in &rows.groups {
+                    attachments::load_reference(
+                        directory,
+                        fingerprint,
+                        symbol,
+                        &mut directories,
+                        &mut loaded.particles,
+                    )?;
+                }
             }
             directories.insert(
                 fs::canonicalize(&reference.directory)
@@ -280,6 +300,21 @@ impl Runtime {
                     symbols,
                     overrides.sword_profile.is_some(),
                 )?);
+        }
+        if let Some(rows) = &self.sword_rows {
+            if overrides.sword_profile.is_some()
+                || self
+                    .particles
+                    .as_ref()
+                    .is_some_and(|particles| particles.has_sword())
+            {
+                return Err(invalid(
+                    "Imported sword rows and another sword mechanics route both own the attack rows",
+                ));
+            }
+            overrides
+                .runtime_resource_patches
+                .extend(rows.patches(manager, entity, symbols)?);
         }
         if let Some(character) = &self.character {
             // The imported profile and an animation donor both name the attachment row's

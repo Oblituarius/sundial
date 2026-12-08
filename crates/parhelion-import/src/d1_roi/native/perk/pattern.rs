@@ -821,7 +821,16 @@ pub(super) fn closure(
     };
     // A status whose HUD identity has no native row takes a private HUD entry through the
     // group's own HUD bindings, since an action bound to an imported group carries none.
-    let group = closure::prepare(source, native, tag, folder, detached)?;
+    let group = closure::prepare(
+        source,
+        native,
+        tag,
+        folder,
+        detached,
+        false,
+        closure::Sword::None,
+        None,
+    )?;
     Ok(Some((
         attachment(p, at, closure::TEMPLATE, None)?,
         group,

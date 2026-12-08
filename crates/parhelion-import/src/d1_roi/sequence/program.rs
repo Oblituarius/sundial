@@ -128,6 +128,36 @@ impl Program {
         Ok(program)
     }
 
+    /// The program's output multiplied by native sequence input `input`, read as a new last input
+    /// (`3C n` pushes input `n`, `03` multiplies, as stock sword strike damage `81A6AC31` reads its
+    /// one input with `3C 01`).
+    pub(super) fn scaled(&self, input: u32) -> Result<Self> {
+        let end = self
+            .code
+            .len()
+            .checked_sub(2)
+            .filter(|&end| self.code[end..] == [0x3E, 0])
+            .context("Scaled program does not end with its output")?;
+        let mut program = self.clone();
+        program.code.truncate(end);
+        program
+            .code
+            .extend([0x3C, u8::try_from(self.inputs)?, 0x03, 0x3E, 0]);
+        program.inputs += 1;
+        program.additional.push(input);
+        let lanes = program
+            .constants
+            .chunks_exact(16)
+            .map(|lane| {
+                std::array::from_fn(|i| {
+                    u32::from_le_bytes(lane[i * 4..i * 4 + 4].try_into().unwrap())
+                })
+            })
+            .collect::<Vec<[u32; 4]>>();
+        procedure::validate(&program.code, &lanes, usize::try_from(program.inputs)?)?;
+        Ok(program)
+    }
+
     pub(super) fn write(
         program: Option<&Self>,
         target: &mut Payload,

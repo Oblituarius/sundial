@@ -469,6 +469,12 @@ impl Source {
             &self.read(armor.strings)?,
             0x88,
         )?;
+        // Button glyphs in the source text become the player's own bindings.
+        let mut variants = variants;
+        crate::d1_roi::localization::native_input_variants(
+            &mut variants,
+            crate::d1_roi::localization::InputContext { sword: false },
+        );
         let mut recipe = json!({"schema":1,"kind":"armor","collection_placement":"sunrise_badge","namespace":namespace,"identity":identity,"name":armor.name,"type_name":armor.kind,"flavor":flavor,
             "donor":{"item_hash":format!("0x{donor_hash:08X}"),"expected_name":donor["name"]},"source":"Source: Rise of Iron",
             "overrides":{"rarity":rarity,"imported_graph":reference,"base_sandbox_perks":[],"socket_columns":columns,"socket_plug_variants":variants,"remove_lore":true}});

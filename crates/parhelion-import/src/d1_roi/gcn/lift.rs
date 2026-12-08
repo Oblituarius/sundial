@@ -66,6 +66,17 @@ struct Lift<'a> {
     targets: BTreeSet<u8>,
     /// The vertex program exports a position.
     position: bool,
+    /// A particle vertex program starts with the vertex index in VGPR 0, as the hardware
+    /// places it: D1 quads take their corner from `index mod 4` and ribbons their side from
+    /// `index mod 2`. Native particle draws index four (two) vertices per instance.
+    vertex_index: bool,
+    /// A particle pixel program that exports colour targets 0 and 1 draws in the native
+    /// low-resolution transparent pass: near and far layer colour in two R11G11B10 targets,
+    /// whose layer coverage the native programs also write to targets 2 and 3 (R8), as the
+    /// source keeps it in the alpha of targets 0 and 1. The composite reads that coverage.
+    layer_coverage: bool,
+    /// The program reads SCC after a lane mask operation (see [`Lift::mask_scc`]).
+    quad_any: bool,
 }
 
 /// The descriptors the Gnm input usage slots place in user registers before the program
@@ -120,6 +131,9 @@ impl<'a> Lift<'a> {
             temps: 0,
             targets: BTreeSet::new(),
             position: false,
+            vertex_index: false,
+            layer_coverage: false,
+            quad_any: false,
         })
     }
 
@@ -941,6 +955,11 @@ impl Lift<'_> {
                         values.push((vgpr + lane as u8, value));
                     }
                 }
+                if self.vertex_index && values.iter().all(|&(vgpr, _)| vgpr != 0) {
+                    values.push((0, "vertex_id".to_owned()));
+                } else {
+                    self.vertex_index = false;
+                }
             }
             Interface::Pixel { input_addr, .. } => {
                 // SPI_PS_INPUT_ADDR order: perspective and linear barycentrics, line
@@ -1044,11 +1063,29 @@ impl Lift<'_> {
                     _ => format!("({source} && !exec)"),
                 };
                 self.assign("exec".to_owned(), value, false);
-                self.assign("scc".to_owned(), "exec".to_owned(), false);
+                let scc = self.mask_scc("exec".to_owned());
+                self.assign("scc".to_owned(), scc, false);
             }
             other => bail!("Unsupported GCN scalar opcode SOP1 {other}"),
         }
         Ok(())
+    }
+
+    /// SCC after an operation on lane masks: whether any lane of the wave has the bit. The
+    /// compiler branches on it to skip work no lane needs, as past a kill (`s_andn2_b64` of the
+    /// live mask, then `s_cbranch_scc0` to the export). This lane's own bit would make a
+    /// killed lane skip that work, though `s_wqm_b64` brings it back as a helper of its quad
+    /// whose values the quad's texture derivatives read: at a decal box's edge, where some
+    /// lanes of a quad fall outside the box, the quad then samples its smallest mip, a line. A
+    /// pixel program takes SCC from the lane's 2x2 quad instead, which is all any observable
+    /// result needs, as a quad with no live lane is thrown away. Other programs have no quads.
+    fn mask_scc(&mut self, mask: String) -> String {
+        if matches!(self.header.interface, Interface::Pixel { .. }) {
+            self.quad_any = true;
+            format!("quad_any({mask})")
+        } else {
+            mask
+        }
     }
 
     fn sop2(&mut self, op: u8, dst: u8, src: [Src; 2]) -> Result<()> {
@@ -1063,7 +1100,8 @@ impl Lift<'_> {
             };
             let target = self.mask_target(dst);
             self.assign(target.clone(), value, false);
-            self.assign("scc".to_owned(), target, false);
+            let scc = self.mask_scc(target);
+            self.assign("scc".to_owned(), scc, false);
             return Ok(());
         }
         let (a, b) = (self.src(src[0])?, self.src(src[1])?);
@@ -1151,6 +1189,13 @@ impl Lift<'_> {
         }
     }
 
+    /// Whether the program writes the native layer coverage targets 2 and 3.
+    fn coverage(&self) -> bool {
+        self.layer_coverage
+            && matches!(self.header.interface, Interface::Pixel { .. })
+            && self.targets.iter().copied().eq([0, 1])
+    }
+
     /// The entry point's parameters, and the outputs it clears first.
     fn parameters(
         &self,
@@ -1184,6 +1229,9 @@ impl Lift<'_> {
                         }
                         (_, None) => {}
                     }
+                }
+                if self.vertex_index {
+                    parameters.push("in uint vertex_id : SV_VertexID".to_owned());
                 }
                 let mut params = exports.clone();
                 params.sort_unstable_by_key(|(_, param)| *param);
@@ -1224,6 +1272,12 @@ impl Lift<'_> {
                 for target in &self.targets {
                     parameters.push(format!("out float4 o{target} : SV_Target{target}"));
                     outputs.push(format!("o{target}"));
+                }
+                if self.coverage() {
+                    for target in [2, 3] {
+                        parameters.push(format!("out float4 o{target} : SV_Target{target}"));
+                        outputs.push(format!("o{target}"));
+                    }
                 }
             }
         }
@@ -1335,6 +1389,7 @@ fn unlinked_inputs(inputs: &[u16], linkage: &[u8]) -> Vec<String> {
 /// Lift a program. `elements` are the native layout's (semantic, index) pairs in stream
 /// order, for a vertex program; `linkage` the vertex program's export semantics in
 /// parameter order, which a pixel program declares in full to keep the same registers.
+#[cfg(test)]
 pub fn hlsl(
     header: &Header,
     code: &[u8],
@@ -1356,12 +1411,25 @@ pub fn hlsl_with(
 ) -> Result<String> {
     let instructions = decode::program(code)?;
     let mut lift = Lift::new(header, cubes)?;
+    lift.vertex_index = whole;
+    lift.layer_coverage = whole;
     lift.prologue(elements)?;
     for Instruction { at, op } in &instructions {
         lift.step(*at, op)?;
     }
     let (parameters, outputs) = lift.parameters(elements, linkage, whole)?;
     let mut text = lift.declarations()?;
+    if lift.quad_any {
+        // Whether any lane of this lane's 2x2 quad holds `b`: the fine derivatives across
+        // the quad are all zero only when the four lanes agree.
+        text.push_str(concat!(
+            "bool quad_any(bool b)\n{\n",
+            "    float f = b ? 1.0 : 0.0;\n",
+            "    float y = ddy_fine(f);\n",
+            "    return f + abs(ddx_fine(f)) + abs(y) + abs(ddx_fine(y)) != 0.0;\n",
+            "}\n",
+        ));
+    }
     writeln!(text, "void main({})\n{{", parameters.join(",\n    "))?;
     text.push_str("    bool exec = true, vcc = false, scc = false;\n");
     for name in outputs {
@@ -1382,6 +1450,9 @@ pub fn hlsl_with(
         writeln!(text, "    uint vg{r} = 0;")?;
     }
     text.push_str(&lift.body);
+    if lift.coverage() {
+        text.push_str("    o2 = o0.wwww;\n    o3 = o1.wwww;\n");
+    }
     text.push_str("}\n");
     Ok(text)
 }
