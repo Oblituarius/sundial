@@ -382,6 +382,13 @@ pub struct WeaponSocketColumnRecipe {
     /// setting, which an added socket starts without.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_perks_in_tooltip: Option<bool>,
+    /// Clears the donor row's metadata this recipe does not name (the index pair at +0x04, the
+    /// flag bytes at +0x08 and the word at +0x38) to the values an added socket starts with. A
+    /// donor row reused for another kind of socket keeps them otherwise: a year-one stat package
+    /// row turned exotic intrinsic (type 677) kept the character screen tooltip from listing the
+    /// intrinsic until they were cleared, as no stock type 677 row sets them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reset_donor_row: bool,
 }
 
 /// Runtime edits applied through a private clone of one finished sandbox perk on a socket plug.

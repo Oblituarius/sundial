@@ -9,6 +9,31 @@ const SOCKET_ROW_ARRAY_DESCRIPTOR_OFFSETS: [usize; 3] = [
     ITEM_ORDINARY_SOCKET_EMBEDDED_PLUGS_OFFSET,
 ];
 
+/// Socket row metadata no recipe field names, which a reused donor row carries over. Every stock
+/// type 677 (exotic armor intrinsic) row holds an added socket's values here: the 16-bit index
+/// pair at +0x04 all set, both flag bytes at +0x08 clear and the word at +0x38 zero. Ancient
+/// Apocalypse Plate's year-one stat package row holds 0x0417, 01 01 and 1 instead.
+const SOCKET_ROW_INDEX_PAIR_OFFSET: usize = 0x04;
+const SOCKET_ROW_FLAGS_OFFSET: usize = 0x08;
+const SOCKET_ROW_TRAILING_WORD_OFFSET: usize = 0x38;
+
+/// Gives a reused donor row an added socket's unnamed metadata (see the offsets above).
+fn reset_donor_row(data: &mut [u8], row: usize) -> AuthoringResult<()> {
+    write_u32(data, row + SOCKET_ROW_INDEX_PAIR_OFFSET, u32::MAX)?;
+    write_u16(data, row + SOCKET_ROW_FLAGS_OFFSET, 0)?;
+    write_u64(data, row + SOCKET_ROW_TRAILING_WORD_OFFSET, 0)
+}
+
+/// Whether a row holds what `reset_donor_row` writes, with the tooltip flag as authored.
+fn donor_row_is_reset(data: &[u8], row: usize, hide: Option<bool>) -> AuthoringResult<bool> {
+    let flags = u16::from(hide.unwrap_or(false)) << 8;
+    let indices = read_u32(data, row + SOCKET_ROW_INDEX_PAIR_OFFSET)?;
+    let trailing = read_u64(data, row + SOCKET_ROW_TRAILING_WORD_OFFSET)?;
+    Ok(indices == u32::MAX
+        && read_u16(data, row + SOCKET_ROW_FLAGS_OFFSET)? == flags
+        && trailing == 0)
+}
+
 /// The selection program of a private roll pool whose recipe states none: one instruction pushing
 /// the literal 1, the program the socket editor's Randomized Plug Set option starts with.
 const SINGLE_ROLL: WeaponNumericInstruction = WeaponNumericInstruction {
@@ -124,6 +149,7 @@ pub(super) fn resolve_socket_column_indices(
                         .and_then(|column| column.reusable_choices)
                         .map(usize::from),
                     hide_perks_in_tooltip: authored.and_then(|column| column.hide_perks_in_tooltip),
+                    reset_donor_row: authored.is_some_and(|column| column.reset_donor_row),
                 }
             })
         })
@@ -712,6 +738,9 @@ pub(super) fn set_weapon_socket_columns(
             row + ITEM_ORDINARY_SOCKET_RANDOMIZED_PLUG_SET_OFFSET,
             column.randomized_plug_set_index.unwrap_or(u16::MAX),
         )?;
+        if column.reset_donor_row {
+            reset_donor_row(data, row)?;
+        }
         if let Some(hide) = column.hide_perks_in_tooltip {
             data[row + ITEM_ORDINARY_SOCKET_HIDE_PERKS_IN_TOOLTIP_OFFSET] = u8::from(hide);
         }
@@ -814,6 +843,8 @@ pub(super) fn validate_weapon_socket_columns(
                 data.get(row + ITEM_ORDINARY_SOCKET_HIDE_PERKS_IN_TOOLTIP_OFFSET)
                     != Some(&u8::from(hide))
             })
+            || (column.reset_donor_row
+                && !donor_row_is_reset(data, row, column.hide_perks_in_tooltip)?)
         {
             return Err(validation(format!(
                 "Authored weapon socket lane {lane} has inconsistent scalar metadata"

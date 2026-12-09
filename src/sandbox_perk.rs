@@ -390,12 +390,11 @@ pub fn clone_and_append_presented_finished_sandbox_perk(
     }
 
     // A declaration-only row has no action, and its runtime key is the no-hash sentinel that
-    // every such row shares. Its copy keeps the sentinel, so the copy has no action either.
-    let declaration_only = new_runtime_key == crate::hash::FNV1_EMPTY_HASH
-        && u32_at(
-            payload,
-            primary_row(layout, donor_index, FINISHED_SANDBOX_PERK_ROW_SIZE)? + 4,
-        )? == crate::hash::FNV1_EMPTY_HASH;
+    // every such row shares. A copy given the sentinel declares the perk without an action,
+    // whatever its source row runs: a display-only plug keeps its source frame's intrinsic perk
+    // for the tooltip so (Murmur's fusion Adaptive Frame perk 419 attaches a graph, Ace of
+    // Spades' Perfect Balance source perk runs one too), and the copy leaves that action out.
+    let declaration_only = new_runtime_key == crate::hash::FNV1_EMPTY_HASH;
     for index in 0..layout.primary.count {
         let row = primary_row(layout, index, FINISHED_SANDBOX_PERK_ROW_SIZE)?;
         let perk_hash = u32_at(payload, row)?;

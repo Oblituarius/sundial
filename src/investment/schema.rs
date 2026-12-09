@@ -181,7 +181,10 @@ pub const ITEM_ORDINARY_SOCKET_DEFAULT_PLUG_OFFSET: usize = 0x02;
 /// A socket row flag in the position of `hidePerksInItemTooltip`. Masterwork sockets, Armor 2.0 mod
 /// sockets and most type 676 stat sockets set it, while Year 1 exotic armor's own type 676 socket
 /// leaves it clear. Setting it did not keep a plug's visible finished perk off the item tooltip in
-/// game, so its effect is unconfirmed.
+/// game, so its effect is unconfirmed. Clearing it alone on an imported exotic's intrinsic row did
+/// not bring the intrinsic into the character screen tooltip either; clearing it together with the
+/// row's +0x04 index pair, +0x08 byte and +0x38 word did (2026-12-08, Parhelion's
+/// `reset_donor_row`).
 pub const ITEM_ORDINARY_SOCKET_HIDE_PERKS_IN_TOOLTIP_OFFSET: usize = 0x09;
 pub const ITEM_ORDINARY_SOCKET_REUSABLE_PLUG_SET_OFFSET: usize = 0x0C;
 pub const ITEM_ORDINARY_SOCKET_RANDOMIZED_SELECTION_PROGRAM_OFFSET: usize = 0x10;

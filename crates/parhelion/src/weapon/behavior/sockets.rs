@@ -171,6 +171,7 @@ pub(crate) fn expand_socket_columns(
                 randomized_selection_program: Vec::new(),
                 reusable_choices: None,
                 hide_perks_in_tooltip: None,
+                reset_donor_row: false,
             });
         let moved = column.lead_with(plug);
         crate::item::follow_moved_variants(&mut expanded.socket_plug_variants, lane, &moved);

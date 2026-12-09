@@ -1597,8 +1597,15 @@ pub(super) fn validate_authored_localization_values(
         let localized_bytes = bytes
             .checked_add(byte_count)
             .and_then(|end| locale.payload.get(bytes..end));
+        // Donor values are one part each; an authored value with input placeholders
+        // (`{input:XXXXXXXX}`) is one part per text run and per placeholder.
+        let expected_parts = LOCALIZATION_DONOR_STRING_HASHES.len()
+            + locale_values
+                .iter()
+                .map(|(_, value)| super::localization::localized_segments(value).len())
+                .sum::<usize>();
         if read_u32(&localization.merged_header, header_tag_offset)? != locale.donor_tag.0
-            || part_count != merged_count
+            || part_count != expected_parts
             || part_class != LOCALIZATION_PART_CLASS
             || aux_count == 0
             || aux_class != LOCALIZATION_AUX_CLASS
@@ -1613,8 +1620,10 @@ pub(super) fn validate_authored_localization_values(
                 .any(|(index, (_, expected))| {
                     decode_localized_value_at(&locale.payload, 2 + index)
                         .ok()
-                        .as_deref()
-                        != Some(*expected)
+                        .is_none_or(|decoded| {
+                            super::localization::localized_segments(&decoded)
+                                != super::localization::localized_segments(expected)
+                        })
                 })
         {
             return Err(validation(format!(

@@ -722,8 +722,7 @@ pub(crate) fn append_localized_data(
         .any(|(index, (_, expected))| {
             decode_localized_value_at(&data, combo_count + index)
                 .ok()
-                .as_deref()
-                != Some(*expected)
+                .is_none_or(|decoded| localized_segments(&decoded) != localized_segments(expected))
         })
     {
         return Err(validation(
@@ -926,7 +925,7 @@ pub(super) fn decode_localized_value_at(data: &[u8], index: usize) -> AuthoringR
 
 #[cfg(test)]
 mod input_tokens {
-    use super::{LocalizedSegment, localized_segments};
+    use super::*;
 
     #[test]
     fn splits_text_and_input_placeholders() {
@@ -950,5 +949,56 @@ mod input_tokens {
             vec![LocalizedSegment::Text("{input:XYZ} {input:1234}")]
         );
         assert_eq!(localized_segments(""), vec![LocalizedSegment::Text("")]);
+    }
+
+    /// One donor value ("Hi") in a minimal string bank, then an authored value with an input
+    /// placeholder: the placeholder becomes its own part and decodes back to the token.
+    #[test]
+    fn input_placeholders_are_their_own_parts() {
+        let mut data = vec![0u8; 0xE8];
+        let mut array = |descriptor: usize, header: usize, count: u64, class: u32| {
+            write_u32(&mut data, header - 4, LOCALIZATION_ARRAY_SENTINEL).unwrap();
+            write_i64(&mut data, descriptor, count as i64).unwrap();
+            write_relative_pointer(&mut data, descriptor + 8, header).unwrap();
+            write_i64(&mut data, header, count as i64).unwrap();
+            write_u32(&mut data, header + 8, class).unwrap();
+        };
+        array(8, 0x60, 1, LOCALIZATION_PART_CLASS);
+        array(
+            LOCALIZATION_AUX_DESCRIPTOR_OFFSET,
+            0x98,
+            1,
+            LOCALIZATION_AUX_CLASS,
+        );
+        array(
+            LOCALIZATION_BYTE_DESCRIPTOR_OFFSET,
+            0xB0,
+            3,
+            LOCALIZATION_BYTE_CLASS,
+        );
+        array(
+            LOCALIZATION_COMBO_DESCRIPTOR_OFFSET,
+            0xC8,
+            1,
+            LOCALIZATION_COMBO_CLASS,
+        );
+        write_relative_pointer(&mut data, 0x70 + 8, 0xC0).unwrap();
+        write_u16(&mut data, 0x70 + 0x14, 2).unwrap();
+        write_u16(&mut data, 0x70 + 0x16, 2).unwrap();
+        write_bytes(&mut data, 0xC0, b"Hi\0").unwrap();
+        write_relative_pointer(&mut data, 0xD8, 0x70).unwrap();
+        write_i64(&mut data, 0xD8 + 8, 1).unwrap();
+        assert_eq!(decode_localized_value_at(&data, 0).unwrap(), "Hi");
+
+        let part = data[0x70..0x90].to_vec();
+        let value = "{input:94134a4d} Press: Unleash it.";
+        let merged = append_localized_data(&data, &part, &[(1, value)]).unwrap();
+        let (part_count, _, _, _) = array_at(&merged, 8).unwrap();
+        assert_eq!(part_count, 3);
+        assert_eq!(decode_localized_value_at(&merged, 0).unwrap(), "Hi");
+        assert_eq!(
+            decode_localized_value_at(&merged, 1).unwrap(),
+            "{input:94134A4D} Press: Unleash it."
+        );
     }
 }

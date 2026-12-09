@@ -767,6 +767,8 @@ struct ResolvedSocketColumn {
     /// Whether the item tooltip leaves the socket's plugs out of its perk rows. Omitted keeps the
     /// row's own flag, which an added socket starts without.
     hide_perks_in_tooltip: Option<bool>,
+    /// Clears the donor row's unnamed metadata to an added socket's values.
+    reset_donor_row: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

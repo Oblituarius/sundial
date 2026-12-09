@@ -701,9 +701,12 @@ fn resolve_plug(
     // A perk with an action becomes an unedited private perk and a declaration-only one a copy
     // without an action. The stock rows stay as they ship.
     // A display-only replacement (`replace_effects` with no perk of its own, such as a frame
-    // renamed for an imported weapon) keeps only its source's visible declaration-only perks,
-    // which carry no action, so the inspect tooltip still has the plug's row: a stock frame's
-    // intrinsic perk is one (runtime key `811C9DC5`), and the tooltip shows nothing without it.
+    // renamed for an imported weapon) keeps its source's first visible perk as a declaration-only
+    // copy (runtime key `811C9DC5`, no action), so the inspect tooltip still has the plug's row:
+    // the tooltip shows a stock frame's intrinsic perk and nothing without it. Most intrinsic
+    // perks carry no action (Aggressive Frame 4D21471C perk 395); Murmur's fusion Adaptive Frame
+    // 345996A7 perk 419 attaches graph 80BC58BC, which the copy leaves out as the replacement
+    // drops every source effect.
     let mut presented_perks = Vec::new();
     if (!variant.replace_effects || display_only)
         && (authored_name_hash.is_some() || authored_description_hash.is_some())
@@ -729,11 +732,11 @@ fn resolve_plug(
                 runtime_values: Vec::new(),
                 action_float_values: Vec::new(),
             };
-            let runtime_action = effect_action(sources, &unedited)?;
-            if display_only && runtime_action.is_some() {
-                // The replacement drops every source effect.
-                continue;
-            }
+            let runtime_action = if display_only {
+                None
+            } else {
+                effect_action(sources, &unedited)?
+            };
             let authored_perk_hash = allocate_identity_hash(
                 namespace,
                 &format!("{roles}/perk/{index}/definition"),
@@ -744,8 +747,9 @@ fn resolve_plug(
                 presented_perks.push((usize::from(index), authored_perk_hash));
                 if display_only {
                     // A replacement writes only its effect rows, so the copy's source row joins
-                    // them for the copy to take its place.
+                    // them for the copy to take its place. One row names the plug.
                     effect_indices.push(index);
+                    break;
                 }
                 continue;
             };

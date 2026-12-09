@@ -259,6 +259,7 @@ impl WeaponRecipeOverrides {
                                 .collect(),
                             reusable_choices: column.reusable_choices,
                             hide_perks_in_tooltip: column.hide_perks_in_tooltip,
+                            reset_donor_row: column.reset_donor_row,
                         })
                     })
                     .transpose()

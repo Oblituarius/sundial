@@ -86,6 +86,10 @@ const STAT_ALLOCATION: [(u16, u16, u32); 4] = [
     (763, 414, 0x6BB6_C22D),
 ];
 
+/// Shadowkeep exotic armor's Intrinsic socket type, which the inventory shows the exotic perk
+/// from (see `armor_order`).
+const EXOTIC_INTRINSIC_SOCKET_TYPE: u16 = 677;
+
 /// Shadowkeep armor's socket order up to its stat sockets: the perk sockets, the intrinsic, then
 /// the shader. A Rise of Iron exotic's talent columns after its first become the perk sockets in
 /// column order and its signature talent the intrinsic, so the item reads as Shadowkeep armor does
@@ -141,6 +145,20 @@ fn armor_order(native: &Value, columns: &[Value], variants: &mut [Value]) -> Res
                 .map(|c| Ok(format!("0x{:08X}", number(&c["hash"])?)))
                 .collect::<Result<Vec<_>>>()?;
             column = json!({"choices":hashes});
+        }
+        if lane == intrinsic && !column.is_null() {
+            // The signature talent shows as the item's intrinsic only from a socket of
+            // Shadowkeep's Intrinsic category (UI category 5 at socket type +6), as every
+            // Shadowkeep exotic's (Crest of Alpha Lupi, Ophidia Spathe: type 677). A year-one
+            // donor's intrinsic socket (type 547, category 1, beside its armor perks) accepts the
+            // same plugs (whitelist 67FBA961) but the inventory popout and inspection skip it
+            // (Twilight Garrison's Tactical Air Support).
+            column["socket_type"] = json!(EXOTIC_INTRINSIC_SOCKET_TYPE);
+            // The donor row it reuses also keeps that socket's unnamed metadata (Ancient
+            // Apocalypse Plate's stat package row: index pair 0x0417, flags 01 01, +0x38 1), which
+            // no stock type 677 row has; with it the character screen tooltip still left the
+            // intrinsic out (verified live 2026-12-08), so the row starts as an added one.
+            column["reset_donor_row"] = json!(true);
         }
         if !column.is_null() && column.get("socket_type").is_none() {
             column["socket_type"] = socket["socket_type"].clone();

@@ -634,6 +634,9 @@ pub struct WeaponSocketColumnOverride {
     /// Whether the item tooltip leaves the socket's plugs out of its perk rows. Omitted keeps the
     /// socket row's own flag.
     pub hide_perks_in_tooltip: Option<bool>,
+    /// Clears the donor row's unnamed metadata (+0x04 index pair, +0x08 flags, +0x38 word) to an
+    /// added socket's values.
+    pub reset_donor_row: bool,
 }
 
 impl WeaponSocketColumnOverride {

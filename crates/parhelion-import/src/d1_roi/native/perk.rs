@@ -2375,17 +2375,26 @@ pub(super) fn translate(
     // first perk socket and the other columns follow it. A bucket with no such exotic, such as
     // class items, keeps the signature as an ordinary perk column.
     // PS4 armor keeps the signature in the donor's own intrinsic socket, with its stat package
-    // replaced, as the imported armor was verified with in game.
+    // replaced, as the imported armor was verified with in game. Its plug still takes the stock
+    // exotic's signature plug as layout: the donor's stat package (Heavy Titan Armor 47C7B101) is
+    // a year-one armor perk (rarity 1 at +0xBA, +0xB9 FF, strings +0x11C 1.0), which the
+    // inventory popout does not list, while every stock exotic intrinsic (Actium War Rig's
+    // 636A05E7) is exotic (5, 22, 4.0) and shows there (Twilight Garrison's Tactical Air Support).
     let mut stat_intrinsic = None;
-    let layout = if host == Host::Armor && signature.is_some() && assembly.source.platform() != 7 {
+    let ps4 = assembly.source.platform() == 7;
+    let layout = if host == Host::Armor && signature.is_some() {
         armor::intrinsic(&mut assembly.native, donor)?
     } else {
         None
     };
-    if host == Host::Armor && layout.is_none() && assembly.source.platform() != 7 {
+    if host == Host::Armor && layout.is_none() && !ps4 {
         signature = None;
     }
-    if let Some(layout) = layout {
+    if let Some(layout) = layout.as_ref().filter(|_| ps4) {
+        if let Some(socket) = intrinsic.as_mut() {
+            socket.plugs = vec![layout.plug];
+        }
+    } else if let Some(layout) = layout {
         signature_socket_type = json!(layout.socket_type);
         let (index, displaced) = signature_slot(
             sockets,
@@ -3384,12 +3393,27 @@ fn lower_talents(
             } else {
                 column
             };
+            // A talent Shadowkeep's air evade performs names the Air Move binding that evade
+            // answers instead of Rise of Iron's double crouch (Twilight Garrison's Tactical Air
+            // Support), see [`crate::d1_roi::localization::air_move_text`].
+            let air_evade = lowered.grants.iter().any(|grant| {
+                matches!(
+                    grant["route"].as_str(),
+                    Some("native_air_evade" | "private_air_evade")
+                )
+            });
+            let description = match step["description"].as_str() {
+                Some(text) if air_evade => {
+                    Value::from(crate::d1_roi::localization::air_move_text(text))
+                }
+                _ => step["description"].clone(),
+            };
             choices.push(Choice {
                 column,
                 row,
                 node: node_index,
                 name: name.to_owned(),
-                description: step["description"].clone(),
+                description,
                 icon,
                 lowered,
                 report,
